@@ -31,6 +31,7 @@ jobs:
       AUTOHACK_GUIDED_SOURCE_PROBES: 'true'
       LOCAL_HUNT_DYNAMIC_ALLOWANCE: 'true'
       LOCAL_CONTROLLER_FULL_SOURCE_INDEX: 'true'
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
     steps:
       - uses: actions/checkout@v4
         with:

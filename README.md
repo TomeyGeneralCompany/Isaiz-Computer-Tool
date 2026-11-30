@@ -160,6 +160,25 @@ The local model uses an 8,192-token context by default. Source reads are paginat
 
 `LOCAL_MODEL_ADAPTER=qwen-agent` selects the installed Qwen-Agent transport bridge to the local Ollama endpoint. Tool execution, evidence validation, and stage restrictions remain with the production controller.
 
+### Optional Gemini API augmentation (controller-regulated)
+
+To augment local Qwen with the Gemini API (including the free tier) while keeping every controller gate, stage lock, schema constraint, and isolated verifier intact, set `GEMINI_API_KEY`:
+
+```dotenv
+GEMINI_API_KEY=your-gemini-api-key
+# Optional overrides (defaults shown):
+GEMINI_MODEL=gemini-4-hydrogen
+GEMINI_AUGMENT_MODE=stage
+GEMINI_AUGMENT_STAGES=ANALYZE,EXPERIMENT
+GEMINI_MAX_CALLS_PER_RUN=40
+GEMINI_FALLBACK_TO_OLLAMA=true
+```
+
+- **`GEMINI_AUGMENT_MODE=stage`** *(default — tandem mode)*: Gemini takes the lead on experiment construction and execution planning (`ANALYZE,EXPERIMENT`), while local Qwen handles `REVIEW`/`REPORT` and automatically takes over with cooldown if Gemini hits a free-tier `429` rate limit, quota cap, or network error.
+- **`GEMINI_AUGMENT_MODE=fallback`**: Local Qwen runs first on all stages; Gemini only steps in on the next turn when Qwen fails transport, returns malformed JSON, or gets rejected by the controller.
+- **`LOCAL_MODEL_ADAPTER=gemini`**: Uses Gemini for all model turns while still enforcing all controller schemas, stage locks, and isolated verifiers.
+- Set `GEMINI_AUGMENT_ENABLED=false` (or omit `GEMINI_API_KEY`) to run 100% on local Qwen/Ollama.
+
 ## Testing and diagnostics
 
 LOTUS includes regression and integration suites for repository navigation, static-analysis leads, source reproduction, controller transitions, model interaction, evidence validation, program selection, database operations, reporting, and independent review.

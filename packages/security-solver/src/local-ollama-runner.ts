@@ -23,6 +23,7 @@ import { allocateAuditContext, compactAuditContext, compactAuditContextWithRequi
 import { soliditySequenceSchema, soliditySequenceJsonSchema, type SoliditySequence } from "./solidity-sequence";
 import { readSourcePage, searchSourcePage, listSourcePage, pageOffset, type ReadSpan } from "./source-inspection";
 import { postOllamaChat } from "../../core/src/ollama-chat";
+import { postGeminiChat, resolveGeminiAugmentConfig, shouldUseGeminiForStage, isGeminiFallbackableError } from "../../core/src/gemini-chat";
 import { auditActionSchema, auditProtocolPrompt, decodeAuditAction } from "./local-audit-protocol";
 import { readFile, realpath, appendFile, writeFile, rename, mkdtemp } from "node:fs/promises";
 import { resolve, relative, sep, join, dirname } from "node:path";
@@ -211,8 +212,13 @@ export async function runLocalAudit(
     throw new Error("Production workflow requires JSON protocol, source probes and no fixture constraints");
   const workflow=limits.productionWorkflow ? new InvestigationWorkflow() : undefined;
   const adapter=process.env.LOCAL_MODEL_ADAPTER || 'ollama';
-  if(!['ollama','qwen-agent'].includes(adapter))throw new Error('Unknown LOCAL_MODEL_ADAPTER');
+  if(!['ollama','qwen-agent','gemini'].includes(adapter))throw new Error('Unknown LOCAL_MODEL_ADAPTER');
   if(adapter==='qwen-agent'&&!structured)throw new Error('Qwen-Agent adapter requires JSON action protocol');
+  const geminiConfig=resolveGeminiAugmentConfig();
+  if(adapter==='gemini'&&!geminiConfig.apiKey)throw new Error('LOCAL_MODEL_ADAPTER=gemini requires GEMINI_API_KEY');
+  let geminiAugmentCalls=0;
+  let geminiCooldownUntil=0;
+  let geminiEscalationReason='';
   let successfulReads = 0;
   let rejectedRequiredProbeFinals = 0;
   let controllerAutoReadCount = 0;
@@ -1781,6 +1787,17 @@ export async function runLocalAudit(
               next:controllerAction?.path||'final',excluded:controllerStalledPaths.size})+'\n');
         }
       } else if(fullIndexMode && !controllerAction)indexedSyntheticStalls=0;
+      const inferredStage=stageLock?.currentStage || (
+        constraints?.action?.length===1 && constraints.action[0]==='final'
+          ? 'REVIEW'
+          : (workflow && constraints?.action?.some(a=>a==='plan_probe'||a==='verify_source') ? 'EXPERIMENT' : 'ANALYZE')
+      );
+      const geminiBudgetAvailable=geminiAugmentCalls<geminiConfig.maxCallsPerRun && Date.now()>=geminiCooldownUntil;
+      const shouldInvokeGeminiFirst=!controllerAction && (
+        adapter==='gemini' ||
+        (geminiBudgetAvailable && shouldUseGeminiForStage(geminiConfig,inferredStage,Boolean(geminiEscalationReason)))
+      );
+      const turnModelLabel=shouldInvokeGeminiFirst ? geminiConfig.model : model;
       if(controllerAction) {
         await appendFile(logFile,'[CONTROLLER_OWNED_ACTION] '+JSON.stringify(controllerAction)+'\n');
         await recordToolActivity(logFile,{phase:'completed',tool:'controller_action',
@@ -1789,9 +1806,9 @@ export async function runLocalAudit(
           turn:turn+1,origin:'controller'});
       } else {
         await recordToolActivity(logFile,{phase:'started',tool:'model_generation',
-          turn:turn+1,model,origin:'model'});
+          turn:turn+1,model:turnModelLabel,origin:'model'});
       }
-      const result: {message?:Message;eval_count?:number;prompt_eval_count?:number;done_reason?:string;load_duration?:number;prompt_eval_duration?:number;eval_duration?:number;total_duration?:number;client_queue_ms?:number} = controllerAction ?
+      const result: {message?:Message;eval_count?:number;prompt_eval_count?:number;done_reason?:string;load_duration?:number;prompt_eval_duration?:number;eval_duration?:number;total_duration?:number;client_queue_ms?:number;provider?:string} = controllerAction ?
         {message:{role:'assistant',content:JSON.stringify(controllerAction)}} :
         await (async () => {
           // A stalled Ollama request must not terminate a multi-hour investigation.
@@ -1804,6 +1821,41 @@ export async function runLocalAudit(
           options: { num_predict:turnGenerationLimit,
             ...(limits.numCtx === undefined ? {} : {num_ctx:settings.numCtx}),
             ...(limits.numThreads === undefined ? {} : {num_thread:settings.numThreads}), ...profile.options } };
+
+          const tryGeminiAugment=async (reason:string,signal:AbortSignal,progressHandler:(progress:any)=>void)=>{
+            geminiAugmentCalls++;
+            const callNumber=geminiAugmentCalls;
+            await appendFile(logFile,'[GEMINI_AUGMENT_CALL] '+JSON.stringify({
+              turn:turn+1,stage:inferredStage,model:geminiConfig.model,
+              mode:adapter==='gemini'?'adapter':geminiConfig.mode,
+              reason,callNumber,maxCalls:geminiConfig.maxCallsPerRun})+'\n');
+            try {
+              const res=await postGeminiChat(request,signal,{config:geminiConfig,onProgress:progressHandler});
+              geminiEscalationReason='';
+              return res;
+            } catch(error) {
+              if(controller.signal.aborted)throw error;
+              const info=isGeminiFallbackableError(error,geminiConfig.apiKey);
+              geminiEscalationReason='';
+              if(adapter==='gemini' && !geminiConfig.fallbackToOllama)throw error;
+              const cooldownMs=info.isRateLimit ? 60_000 : 15_000;
+              geminiCooldownUntil=Date.now()+cooldownMs;
+              await appendFile(logFile,'[GEMINI_AUGMENT_FALLBACK] '+JSON.stringify({
+                turn:turn+1,stage:inferredStage,model:geminiConfig.model,
+                isRateLimit:info.isRateLimit,cooldownMs,reason:info.reason})+'\n');
+              return null;
+            }
+          };
+
+          if(shouldInvokeGeminiFirst) {
+            const gemAttemptController=new AbortController();
+            const gemSignal=AbortSignal.any([controller.signal,gemAttemptController.signal]);
+            const gemProgress=(progress:any)=>{ onProgress?.(progress); };
+            const gemReason=adapter==='gemini' ? 'adapter_gemini' : (geminiEscalationReason || 'stage_primary');
+            const gemRes=await tryGeminiAugment(gemReason,gemSignal,gemProgress);
+            if(gemRes) return gemRes;
+          }
+
           for(let attempt=1;attempt<=5;attempt++) {
             controller.signal.throwIfAborted();
             const attemptController=new AbortController();
@@ -1819,10 +1871,19 @@ export async function runLocalAudit(
             };
             const signal=AbortSignal.any([controller.signal,attemptController.signal]);
             try {
-              return await (adapter==='qwen-agent'?postQwenAgentJson:postOllamaChat)(
+              const res=await (adapter==='qwen-agent'?postQwenAgentJson:postOllamaChat)(
                 endpoint,request,signal,{onProgress:progressHandler});
+              return res;
             } catch(error) {
               if(controller.signal.aborted)throw error;
+              // If local Ollama stalls/fails during a Gemini-augmented stage, escalate once
+              // to Gemini before exhausting local retries.
+              if(attempt>=2 && !shouldInvokeGeminiFirst && geminiConfig.enabled &&
+                 geminiAugmentCalls<geminiConfig.maxCallsPerRun && Date.now()>=geminiCooldownUntil &&
+                 shouldUseGeminiForStage(geminiConfig,inferredStage,true)) {
+                const gemRes=await tryGeminiAugment('qwen_transport_error',signal,progressHandler);
+                if(gemRes) return gemRes;
+              }
               if(attempt===5){
                 if(stageLock?.currentStage==='ANALYZE' && analyzeModelPending){
                   await appendFile(logFile,'[ANALYSIS_MODEL_UNAVAILABLE] '+JSON.stringify({
@@ -1847,9 +1908,11 @@ export async function runLocalAudit(
             } finally {clearTimeout(inactivityTimer);}
           }
           throw new Error('Model request retries exhausted');
-        })() as { message?: Message; eval_count?: number; prompt_eval_count?: number; done_reason?: string; load_duration?:number; prompt_eval_duration?:number; eval_duration?:number; total_duration?:number; client_queue_ms?:number };
+        })() as { message?: Message; eval_count?: number; prompt_eval_count?: number; done_reason?: string; load_duration?:number; prompt_eval_duration?:number; eval_duration?:number; total_duration?:number; client_queue_ms?:number; provider?:string };
+      const turnProvider:'controller'|'ollama'|'gemini'=controllerAction ? 'controller' : (result.provider==='gemini' ? 'gemini' : 'ollama');
       if(!controllerAction)await recordToolActivity(logFile,{
-        phase:'completed',tool:'model_generation',turn:turn+1,model,
+        phase:'completed',tool:'model_generation',turn:turn+1,
+        model:result.provider==='gemini'?geminiConfig.model:model,
         durationMs:Date.now()-started,origin:'model',
         generatedTokens:result.eval_count ?? null,
         promptTokens:result.prompt_eval_count ?? null});
@@ -1870,6 +1933,7 @@ export async function runLocalAudit(
         catch {
           if(stageLock?.currentStage==='ANALYZE' && analyzeModelPending){
             analyzeTurnsRemaining--;
+            if(turnProvider==='ollama')geminiEscalationReason='qwen_invalid_json_action';
             await appendFile(logFile,'[ANALYSIS_EXPERIMENT_REJECTED] '+
               JSON.stringify({reason:'invalid_json_action',remainingTurns:analyzeTurnsRemaining})+'\n');
             if(analyzeTurnsRemaining>0) {
@@ -2165,6 +2229,7 @@ export async function runLocalAudit(
             else if(action.action==='assess_lead'&&(!action.hypothesis?.trim()||action.hypothesis.trim().length<12))
               error='assess_lead requires a falsifiable source-backed hypothesis';
             if(error){
+              if(turnProvider==='ollama')geminiEscalationReason='qwen_lead_rejected';
               await appendFile(logFile,'[ANALYSIS_LEAD_REJECTED] '+JSON.stringify({
                 leadId:(action as typeof action & {leadId?:string}).leadId,path:action.path,query:action.query,
                 error,remainingTurns:analyzeTurnsRemaining})+'\n');
@@ -2243,9 +2308,12 @@ export async function runLocalAudit(
               acceptError=String(error).slice(0,200);
             }
           }
-          if(acceptError)await appendFile(logFile,'[ANALYSIS_EXPERIMENT_REJECTED] '+
+          if(acceptError){
+            if(turnProvider==='ollama')geminiEscalationReason='qwen_experiment_rejected';
+            await appendFile(logFile,'[ANALYSIS_EXPERIMENT_REJECTED] '+
             JSON.stringify({path:action.path,selector:action.query,error:acceptError,
               remainingTurns:analyzeTurnsRemaining})+'\n');
+          }
           messages.push({role:'user',content:acceptError
             ? 'discover_experiment rejected: '+acceptError+'. '+analysisPacketPrompt()
             : 'Accepted discover_experiment ('+action.query+'). Remaining ANALYZE turns: '+analyzeTurnsRemaining+'. '+analysisPacketPrompt()});
@@ -2312,6 +2380,7 @@ export async function runLocalAudit(
           else workflow!.feedback(workflowError);
           consecutiveWorkflowRejections=lastWorkflowRejection===workflowError?consecutiveWorkflowRejections+1:1;
           lastWorkflowRejection=workflowError;
+          if(turnProvider==='ollama')geminiEscalationReason='qwen_workflow_rejected';
           await appendFile(logFile,'[WORKFLOW_REJECTED] '+workflowError+'\n');
           // Do not waste the remaining turns on a repeated untestable plan.
           // Choose an already-ranked unread source, never a fabricated target.
@@ -2362,6 +2431,7 @@ export async function runLocalAudit(
                 ' Inspect actual declarations'+(action.path.endsWith('.sol')?' with outline_solidity':' in the source')+'; do not guess names.';
               const feedback='No matching source function declaration for '+action.query+'; no probe was run.'+suffix;
               workflow.feedback(feedback);
+              if(turnProvider==='ollama')geminiEscalationReason='qwen_plan_rejected';
               await appendFile(logFile,'[PLAN_REJECTED] '+feedback+'\n');
               if(workflow.rejectedRequiredProbePlan())
                 await appendFile(logFile,'[REQUIRED_PROBE_PLAN_RELEASED] Repeated undeclared plans; reopen investigation\n');

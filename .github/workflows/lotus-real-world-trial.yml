@@ -22,6 +22,7 @@ jobs:
     env:
       PROJECT_ROOT: ${{ github.workspace }}
       GITHUB_TOKEN: ${{ github.token }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       TRIAL_PROGRAM_ID: ${{ inputs.program_id }}
       LOCAL_OLLAMA_MODEL: qwen3:4b
       LOCAL_MODEL_ADAPTER: ollama

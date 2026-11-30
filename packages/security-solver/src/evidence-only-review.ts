@@ -1,5 +1,6 @@
 import {appendFile} from 'node:fs/promises';
 import {postOllamaChat} from '../../core/src/ollama-chat';
+import {postGeminiChat,resolveGeminiAugmentConfig,shouldUseGeminiForStage,isGeminiFallbackableError} from '../../core/src/gemini-chat';
 
 type VerdictResponse={message?:{content?:string;thinking?:string};eval_count?:number;prompt_eval_count?:number;done_reason?:string};
 
@@ -35,6 +36,7 @@ export async function runEvidenceOnlyReview(input:{
   let previousRejectedContent='';
   let repeatedRejectionCount=0;
   const url=process.env.AUTOHACK_OLLAMA_URL||'http://127.0.0.1:11434/api/chat';
+  const geminiConfig=resolveGeminiAugmentConfig();
   for(let attempt=1;attempt<=attempts;attempt++){
     input.signal.throwIfAborted();
     await appendFile(input.logFile,'[EVIDENCE_ONLY_REVIEW_REQUEST] '+JSON.stringify({attempt,model:input.model})+'\n');
@@ -49,9 +51,23 @@ export async function runEvidenceOnlyReview(input:{
         // A deterministic rejected verdict can recur forever with temperature 0.
         // Diversify only on a repeated rejected verdict; evidence stays immutable.
         temperature:(repeatedRejectionCount>0 || attempt>1) ? 0.35 : 0}};
-    const response=await (input.transport
-      ?input.transport(payload,input.signal)
-      :postOllamaChat(url,payload,input.signal)) as VerdictResponse;
+    const useGemini=!input.transport && shouldUseGeminiForStage(geminiConfig,'REVIEW',attempt>1);
+    let response:VerdictResponse;
+    if(useGemini){
+      await appendFile(input.logFile,'[GEMINI_AUGMENT_CALL] '+JSON.stringify({stage:'REVIEW',attempt,model:geminiConfig.model,mode:geminiConfig.mode})+'\n');
+      try {
+        response=await postGeminiChat(payload,input.signal,{config:geminiConfig}) as VerdictResponse;
+      } catch(error) {
+        if(input.signal.aborted||!geminiConfig.fallbackToOllama)throw error;
+        const info=isGeminiFallbackableError(error,geminiConfig.apiKey);
+        await appendFile(input.logFile,'[GEMINI_AUGMENT_FALLBACK] '+JSON.stringify({stage:'REVIEW',attempt,isRateLimit:info.isRateLimit,reason:info.reason})+'\n');
+        response=await postOllamaChat(url,payload,input.signal) as VerdictResponse;
+      }
+    } else {
+      response=await (input.transport
+        ?input.transport(payload,input.signal)
+        :postOllamaChat(url,payload,input.signal)) as VerdictResponse;
+    }
     const content=response.message?.content?.trim()||'';
     await appendFile(input.logFile,'[EVIDENCE_ONLY_REVIEW_RESPONSE] '+JSON.stringify({attempt,contentCharacters:content.length,thinkingCharacters:response.message?.thinking?.length??0,generatedTokens:response.eval_count??null,finishReason:response.done_reason??null})+'\n');
     let feedback:string|null;
