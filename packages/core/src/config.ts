@@ -20,6 +20,16 @@ const configSchema = z.object({
   // Claude backend: "cli" (uses Max subscription) or "api" (uses ANTHROPIC_API_KEY)
   CLAUDE_BACKEND: z.enum(["cli", "api"]).default("cli"),
 
+  // Optional Gemini API augmentation hook (strictly controller-regulated; off when GEMINI_API_KEY is empty)
+  GEMINI_API_KEY: z.string().optional().default(""),
+  GEMINI_MODEL: z.string().default("gemini-4-hydrogen"),
+  GEMINI_AUGMENT_ENABLED: envBoolean.optional(),
+  GEMINI_AUGMENT_MODE: z.enum(["fallback", "stage"]).default("fallback"),
+  GEMINI_AUGMENT_STAGES: z.string().default("ANALYZE,EXPERIMENT"),
+  GEMINI_MAX_CALLS_PER_RUN: z.coerce.number().int().min(1).max(500).default(40),
+  GEMINI_TIMEOUT_MS: z.coerce.number().int().min(5000).max(300000).default(90000),
+  GEMINI_FALLBACK_TO_OLLAMA: envBoolean.default(true),
+
   // HackerOne
   HACKERONE_ENABLED: envBoolean.default(false),
   HACKERONE_POLL_MINUTES: z.coerce.number().default(60),

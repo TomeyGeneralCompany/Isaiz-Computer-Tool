@@ -21,3 +21,4 @@ export { programCandidateBlocker, recordHuntAttempt } from "./program-eligibilit
 export { postOllamaJson } from "./ollama-http";
 
 export { withPipeline, sequentialPipelineEnabled, runSequentialPass, writePipelineStatus, readPipelineStatus } from "./pipeline";
+export { postGeminiChat, resolveGeminiAugmentConfig, shouldUseGeminiForStage, isGeminiFallbackableError, translateMessagesToGemini, translateToolsToGemini, sanitizeGeminiJsonSchema, sanitizeGeminiErrorMessage, setGeminiClientFactoryForTesting, type GeminiAugmentConfig, type GeminiAugmentMode, type GeminiAugmentStage } from "./gemini-chat";
