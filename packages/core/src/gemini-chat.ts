@@ -13,6 +13,7 @@ export interface GeminiAugmentConfig {
   maxCallsPerRun: number;
   timeoutMs: number;
   fallbackToOllama: boolean;
+  useVertexAI: boolean;
   thinkingLevel?: ThinkingLevel;
 }
 
@@ -71,9 +72,10 @@ export function setGeminiClientFactoryForTesting(factory: GeminiClientFactory | 
   _testClientFactory = factory;
 }
 
-function createDefaultGeminiClient(apiKey: string): GeminiGenerateClient {
+function createDefaultGeminiClient(apiKey: string, useVertexAI = false): GeminiGenerateClient {
   return new GoogleGenAI({
     apiKey,
+    ...(useVertexAI ? { vertexai: true } : {}),
     httpOptions: {
       headers: {
         "User-Agent": "aistudio-build",
@@ -160,6 +162,7 @@ export function resolveGeminiAugmentConfig(
   }
   const fallbackRaw = (env.GEMINI_FALLBACK_TO_OLLAMA || "true").trim().toLowerCase();
   const fallbackToOllama = fallbackRaw !== "false";
+  const useVertexAI = (env.GEMINI_USE_VERTEXAI || "").trim().toLowerCase() === "true";
 
   const enabled = Boolean(apiKey) && explicitEnabled !== "false" && stages.size > 0;
   const thinkingLevel = parseThinkingLevel(env.GEMINI_THINKING_LEVEL, model);
@@ -173,6 +176,7 @@ export function resolveGeminiAugmentConfig(
     maxCallsPerRun,
     timeoutMs,
     fallbackToOllama,
+    useVertexAI,
     ...(thinkingLevel ? { thinkingLevel } : {}),
   };
 }
@@ -277,6 +281,7 @@ export function sanitizeGeminiErrorMessage(error: unknown, apiKey?: string): str
     msg = msg.split(apiKey).join("[REDACTED_GEMINI_KEY]");
   }
   msg = msg.replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_GEMINI_KEY]");
+  msg = msg.replace(/AQ\.[0-9A-Za-z._-]{20,}/g, "[REDACTED_GEMINI_KEY]");
   return msg.slice(0, 300);
 }
 
@@ -370,8 +375,11 @@ export async function postGeminiChat(
     requestConfig.thinkingConfig = { thinkingLevel: config.thinkingLevel };
   }
 
-  const factory = options.clientFactory ?? _testClientFactory ?? createDefaultGeminiClient;
-  const client = factory(config.apiKey);
+  const client = options.clientFactory
+    ? options.clientFactory(config.apiKey)
+    : _testClientFactory
+      ? _testClientFactory(config.apiKey)
+      : createDefaultGeminiClient(config.apiKey, config.useVertexAI);
 
   const startedAt = Date.now();
   let timer: ReturnType<typeof setTimeout> | undefined;

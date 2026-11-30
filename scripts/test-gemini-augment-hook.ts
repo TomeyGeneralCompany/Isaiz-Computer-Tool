@@ -111,10 +111,11 @@ import { runEvidenceOnlyReview } from "../packages/security-solver/src/evidence-
   assert.ok(decls[0].parametersJsonSchema);
 
   const redacted = sanitizeGeminiErrorMessage(
-    new Error("Upstream rejected AIzaSyFakeSecretKey1234567890123456 and my-secret-token"),
+    new Error("Upstream rejected AIzaSyFakeSecretKey1234567890123456 and AQ.FakeVertexExpressKey1234567890_abc and my-secret-token"),
     "my-secret-token",
   );
   assert.ok(!redacted.includes("AIzaSyFakeSecretKey"));
+  assert.ok(!redacted.includes("AQ.FakeVertexExpressKey"));
   assert.ok(!redacted.includes("my-secret-token"));
   assert.equal(isGeminiFallbackableError(new Error("429 RESOURCE_EXHAUSTED quota exceeded")).isRateLimit, true);
 }
