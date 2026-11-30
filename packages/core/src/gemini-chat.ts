@@ -8,10 +8,12 @@ export interface GeminiAugmentConfig {
   enabled: boolean;
   apiKey: string;
   model: string;
+  fallbackModel?: string;
   mode: GeminiAugmentMode;
   stages: Set<GeminiAugmentStage>;
   maxCallsPerRun: number;
   timeoutMs: number;
+  minIntervalMs: number;
   fallbackToOllama: boolean;
   useVertexAI: boolean;
   thinkingLevel?: ThinkingLevel;
@@ -85,7 +87,7 @@ function createDefaultGeminiClient(apiKey: string, useVertexAI = false): GeminiG
 }
 
 function parseStages(raw: string | undefined): Set<GeminiAugmentStage> {
-  const text = (raw ?? "ANALYZE,EXPERIMENT").trim();
+  const text = (raw ?? "ANALYZE,EXPERIMENT,REVIEW").trim();
   if (!text || text.toUpperCase() === "NONE") return new Set();
   const out = new Set<GeminiAugmentStage>();
   for (const part of text.split(",")) {
@@ -121,9 +123,10 @@ function parseThinkingLevel(raw: string | undefined, model: string): ThinkingLev
  * local Qwen/Ollama runs identically to default behavior.
  *
  * When GEMINI_API_KEY is provided (and GEMINI_AUGMENT_ENABLED is not "false"),
- * augmentation defaults to mode="stage" (tandem: Gemini leads ANALYZE,EXPERIMENT;
- * local Qwen handles REVIEW/REPORT and takes over automatically on 429/budget) with
- * model="gemini-4-hydrogen" and bounded per-run call cap (default 40).
+ * augmentation defaults to mode="fallback" (Qwen-first: local Qwen handles every
+ * turn first, and Gemini steps in ONLY when Qwen struggles — rejected lead/experiment,
+ * malformed JSON, rejected review, or transport error) across ANALYZE,EXPERIMENT,REVIEW
+ * with model="gemini-4-hydrogen" (MEDIUM thinking), 5s pacing, and bounded per-run call cap (default 40).
  */
 export function resolveGeminiAugmentConfig(
   env: Record<string, string | undefined> = process.env,
@@ -137,7 +140,7 @@ export function resolveGeminiAugmentConfig(
     throw new Error(`Deprecated GEMINI_MODEL "${model}" is unsupported; use gemini-4-hydrogen or another active Gemini model`);
   }
 
-  const rawMode = (env.GEMINI_AUGMENT_MODE || "stage").trim().toLowerCase();
+  const rawMode = (env.GEMINI_AUGMENT_MODE || "fallback").trim().toLowerCase();
   if (rawMode !== "fallback" && rawMode !== "stage") {
     throw new Error(`GEMINI_AUGMENT_MODE must be "fallback" or "stage" (received "${rawMode}")`);
   }
@@ -150,10 +153,30 @@ export function resolveGeminiAugmentConfig(
     throw new Error("GEMINI_MAX_CALLS_PER_RUN must be an integer between 1 and 500");
   }
 
-  const timeoutRaw = env.GEMINI_TIMEOUT_MS ?? "90000";
+  const timeoutRaw = env.GEMINI_TIMEOUT_MS ?? "120000";
   const timeoutMs = Number(timeoutRaw);
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 5000 || timeoutMs > 300000) {
     throw new Error("GEMINI_TIMEOUT_MS must be an integer between 5000 and 300000");
+  }
+
+  const minIntervalRaw = env.GEMINI_MIN_INTERVAL_MS ?? "5000";
+  const minIntervalMs = Number(minIntervalRaw);
+  if (!Number.isSafeInteger(minIntervalMs) || minIntervalMs < 0 || minIntervalMs > 120000) {
+    throw new Error("GEMINI_MIN_INTERVAL_MS must be an integer between 0 and 120000");
+  }
+
+  const rawFallbackModel = (
+    env.GEMINI_FALLBACK_MODEL ?? (model === "gemini-4-hydrogen" ? "gemini-3.1-flash-lite" : "")
+  ).trim();
+  let fallbackModel: string | undefined;
+  if (rawFallbackModel && rawFallbackModel.toLowerCase() !== "none" && rawFallbackModel !== model) {
+    if (!/^[a-z0-9._-]+$/i.test(rawFallbackModel)) {
+      throw new Error(`Invalid GEMINI_FALLBACK_MODEL: ${rawFallbackModel}`);
+    }
+    if (DEPRECATED_GEMINI_MODELS.has(rawFallbackModel.toLowerCase())) {
+      throw new Error(`Deprecated GEMINI_FALLBACK_MODEL "${rawFallbackModel}" is unsupported`);
+    }
+    fallbackModel = rawFallbackModel;
   }
 
   const explicitEnabled = (env.GEMINI_AUGMENT_ENABLED || "").trim().toLowerCase();
@@ -165,16 +188,23 @@ export function resolveGeminiAugmentConfig(
   const useVertexAI = (env.GEMINI_USE_VERTEXAI || "").trim().toLowerCase() === "true";
 
   const enabled = Boolean(apiKey) && explicitEnabled !== "false" && stages.size > 0;
-  const thinkingLevel = parseThinkingLevel(env.GEMINI_THINKING_LEVEL, model);
+  // Default gemini-4-hydrogen / gemini-4-neon to MEDIUM thinking (instead of implicit HIGH)
+  // to lower latency, prevent 90s+ timeouts, and conserve token/RPM quota.
+  const explicitThinking = parseThinkingLevel(env.GEMINI_THINKING_LEVEL, model);
+  const thinkingLevel =
+    explicitThinking ??
+    (model === "gemini-4-hydrogen" || model === "gemini-4-neon" ? ThinkingLevel.MEDIUM : undefined);
 
   return {
     enabled,
     apiKey,
     model,
+    ...(fallbackModel ? { fallbackModel } : {}),
     mode,
     stages,
     maxCallsPerRun,
     timeoutMs,
+    minIntervalMs,
     fallbackToOllama,
     useVertexAI,
     ...(thinkingLevel ? { thinkingLevel } : {}),
@@ -285,9 +315,23 @@ export function sanitizeGeminiErrorMessage(error: unknown, apiKey?: string): str
   return msg.slice(0, 300);
 }
 
+export function parseGeminiRetryAfterMs(message: string): number | undefined {
+  const match = message.match(/(?:retry(?:\s+in\s+|\s+after\s+|Delay["':\s]+))(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?)?/i);
+  if (!match) return undefined;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value) || value <= 0) return undefined;
+  const unit = (match[2] || "s").toLowerCase();
+  const ms = unit === "ms" ? Math.round(value) : Math.round(value * 1000);
+  return Math.min(300_000, Math.max(5_000, ms));
+}
+
 export function isGeminiFallbackableError(error: unknown, apiKey?: string): {
   fallbackable: boolean;
   isRateLimit: boolean;
+  isHighDemand: boolean;
+  isTimeout: boolean;
+  isPermanentAuthError: boolean;
+  retryAfterMs?: number;
   reason: string;
 } {
   const reason = sanitizeGeminiErrorMessage(error, apiKey);
@@ -295,13 +339,19 @@ export function isGeminiFallbackableError(error: unknown, apiKey?: string): {
   const isRateLimit =
     status === 429 ||
     /\b429\b|RESOURCE_EXHAUSTED|rate[_\s-]?limit|quota/i.test(reason);
+  const isHighDemand =
+    status === 503 ||
+    /\b503\b|UNAVAILABLE|high demand|overloaded/i.test(reason);
+  const isTimeout =
+    status === 504 ||
+    /DEADLINE_EXCEEDED|timed out|ETIMEDOUT/i.test(reason);
   const isTransient =
     isRateLimit ||
+    isHighDemand ||
+    isTimeout ||
     status === 500 ||
     status === 502 ||
-    status === 503 ||
-    status === 504 ||
-    /UNAVAILABLE|DEADLINE_EXCEEDED|INTERNAL|timed out|ETIMEDOUT|ECONNRESET|EAI_AGAIN|fetch failed|network/i.test(reason);
+    /INTERNAL|ECONNRESET|EAI_AGAIN|fetch failed|network/i.test(reason);
   const isAuthOrConfig =
     status === 400 ||
     status === 401 ||
@@ -310,16 +360,58 @@ export function isGeminiFallbackableError(error: unknown, apiKey?: string): {
     /API_KEY_INVALID|PERMISSION_DENIED|NOT_FOUND/i.test(reason);
   // Even on auth/400/404 in hybrid augmentation mode, falling back to local Qwen
   // keeps an autonomous local hunt alive while logging the exact sanitized reason.
+  const isPermanentAuthError =
+    status === 401 ||
+    status === 403 ||
+    /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(reason);
+  const retryAfterMs = parseGeminiRetryAfterMs(reason);
   return {
     fallbackable: isTransient || isAuthOrConfig,
     isRateLimit,
+    isHighDemand,
+    isTimeout,
+    isPermanentAuthError,
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     reason,
   };
+}
+
+/** Adaptive exponential backoff cooldown so repeated 503/429 spikes cool down gracefully. */
+export function computeGeminiCooldownMs(
+  info: { isRateLimit: boolean; retryAfterMs?: number },
+  consecutiveFailures: number,
+): number {
+  const streak = Math.max(1, consecutiveFailures);
+  if (info.isRateLimit) {
+    const exp = 60_000 * Math.pow(2, Math.min(streak - 1, 2)); // 60s -> 120s -> 180s
+    return Math.min(180_000, Math.max(info.retryAfterMs ?? 0, exp));
+  }
+  const exp = 20_000 * Math.pow(2, Math.min(streak - 1, 3)); // 20s -> 40s -> 80s -> 160s
+  return Math.min(180_000, Math.max(info.retryAfterMs ?? 0, exp));
+}
+
+let _lastGeminiCallCompletedAt = 0;
+
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason ?? new DOMException("Gemini pacing sleep aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export interface GeminiChatCallOptions extends ChatProgressOptions {
   config?: GeminiAugmentConfig;
   clientFactory?: GeminiClientFactory;
+  enforcePacingInTests?: boolean;
 }
 
 /**
@@ -375,48 +467,82 @@ export async function postGeminiChat(
     requestConfig.thinkingConfig = { thinkingLevel: config.thinkingLevel };
   }
 
+  const isMockClient = Boolean(options.clientFactory || _testClientFactory);
   const client = options.clientFactory
     ? options.clientFactory(config.apiKey)
     : _testClientFactory
       ? _testClientFactory(config.apiKey)
       : createDefaultGeminiClient(config.apiKey, config.useVertexAI);
 
+  if (config.minIntervalMs > 0 && (!isMockClient || options.enforcePacingInTests) && _lastGeminiCallCompletedAt > 0) {
+    const waitMs = config.minIntervalMs - (Date.now() - _lastGeminiCallCompletedAt);
+    if (waitMs > 0) {
+      await sleepWithSignal(waitMs, signal);
+    }
+  }
+
+  const invokeModel = (targetModel: string, cfg: Record<string, unknown>) =>
+    new Promise<Awaited<ReturnType<GeminiGenerateClient["models"]["generateContent"]>>>(
+      (resolve, reject) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let onAbort: (() => void) | undefined;
+        let settled = false;
+        const done = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (onAbort) signal.removeEventListener("abort", onAbort);
+          fn();
+        };
+
+        onAbort = () => done(() => reject(signal.reason ?? new DOMException("Gemini request aborted", "AbortError")));
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        timer = setTimeout(
+          () => done(() => reject(new Error(`Gemini request timed out after ${config.timeoutMs}ms`))),
+          config.timeoutMs,
+        );
+
+        client.models
+          .generateContent({
+            model: targetModel,
+            contents,
+            config: cfg,
+          })
+          .then((res) => done(() => resolve(res)))
+          .catch((err) => done(() => reject(err)));
+      },
+    );
+
   const startedAt = Date.now();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let onAbort: (() => void) | undefined;
-
-  const response = await new Promise<Awaited<ReturnType<GeminiGenerateClient["models"]["generateContent"]>>>(
-    (resolve, reject) => {
-      let settled = false;
-      const done = (fn: () => void) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (onAbort) signal.removeEventListener("abort", onAbort);
-        fn();
-      };
-
-      onAbort = () => done(() => reject(signal.reason ?? new DOMException("Gemini request aborted", "AbortError")));
-      if (signal.aborted) {
-        onAbort();
-        return;
+  let usedModel = config.model;
+  let response: Awaited<ReturnType<GeminiGenerateClient["models"]["generateContent"]>>;
+  try {
+    response = await invokeModel(config.model, requestConfig);
+  } catch (primaryErr) {
+    const errInfo = isGeminiFallbackableError(primaryErr, config.apiKey);
+    if (errInfo.isHighDemand && config.fallbackModel && config.fallbackModel !== config.model && !signal.aborted) {
+      // Primary model hit 503 high demand; pause briefly and retry once on the lighter fallback model.
+      if (!isMockClient) {
+        await sleepWithSignal(2000, signal);
       }
-      signal.addEventListener("abort", onAbort, { once: true });
-      timer = setTimeout(
-        () => done(() => reject(new Error(`Gemini request timed out after ${config.timeoutMs}ms`))),
-        config.timeoutMs,
-      );
-
-      client.models
-        .generateContent({
-          model: config.model,
-          contents,
-          config: requestConfig,
-        })
-        .then((res) => done(() => resolve(res)))
-        .catch((err) => done(() => reject(err)));
-    },
-  );
+      const fallbackConfig: Record<string, unknown> = { ...requestConfig };
+      if (config.fallbackModel === "gemini-3.1-flash-lite") {
+        fallbackConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      } else if (config.thinkingLevel === ThinkingLevel.XHIGH && !["gemini-4-neon", "gemini-4-hydrogen"].includes(config.fallbackModel)) {
+        fallbackConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.MEDIUM };
+      }
+      usedModel = config.fallbackModel;
+      response = await invokeModel(config.fallbackModel, fallbackConfig);
+    } else {
+      _lastGeminiCallCompletedAt = Date.now();
+      throw primaryErr;
+    }
+  }
+  _lastGeminiCallCompletedAt = Date.now();
 
   const text = typeof response.text === "string" ? response.text.trim() : "";
   const toolCalls = Array.isArray(response.functionCalls)
@@ -443,7 +569,7 @@ export async function postGeminiChat(
   const elapsedMs = Math.max(1, Date.now() - startedAt);
   const finishReason = response.candidates?.[0]?.finishReason;
   return {
-    model: config.model,
+    model: usedModel,
     done: true,
     done_reason: typeof finishReason === "string" ? finishReason.toLowerCase() : "stop",
     message: {
