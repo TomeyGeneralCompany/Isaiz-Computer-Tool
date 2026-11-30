@@ -8,7 +8,7 @@ import {mkdirSync, writeFileSync, readdirSync, statSync, readFileSync, openSync,
 import {advanceBountyProgress,consumeTelemetryChunk,idleBountyExpired,latestModelLifecycleEvent,pickLatestProgressEvent,selectCurrentBountyLog,type BountyProgress} from './one-bounty-progress';
 import {join, resolve} from 'node:path';
 import {eq} from 'drizzle-orm';
-import {ensureOneBountyDeterministicEngine} from './one-bounty-settings';
+import {ensureOneBountyLocalModel} from './one-bounty-settings';
 
 type Args={list:boolean; program?:string; timeoutMin:number; help:boolean};
 export function parseOneBountyArgs(argv:string[]):Args {
@@ -47,8 +47,8 @@ async function main() {
   process.env.PROJECT_ROOT=root;
   // This opt-out is process-local; never alter the operator's saved settings.
   process.env.AUTOHACK_SINGLE_BOUNTY_DIAGNOSTIC='1';
-  // Enforce the deterministic investigator even when .env contains legacy model settings.
-  ensureOneBountyDeterministicEngine(process.env);
+  // Match the configured application's Qwen3 default when .env omits the optional name.
+  ensureOneBountyLocalModel(process.env);
   const {getDb,schema}=await import('../packages/core/src/index');
   const {rankEligiblePrograms,huntProgram,processAdversarialQueue,getProgramSelectionSummary}=await import('../packages/security-solver/src/index');
   const {requestLocalJobCancellation}=await import('../packages/security-solver/src/local-job');
