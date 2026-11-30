@@ -288,6 +288,7 @@ export function sanitizeGeminiErrorMessage(error: unknown, apiKey?: string): str
 export function isGeminiFallbackableError(error: unknown, apiKey?: string): {
   fallbackable: boolean;
   isRateLimit: boolean;
+  isPermanentAuthError: boolean;
   reason: string;
 } {
   const reason = sanitizeGeminiErrorMessage(error, apiKey);
@@ -310,9 +311,14 @@ export function isGeminiFallbackableError(error: unknown, apiKey?: string): {
     /API_KEY_INVALID|PERMISSION_DENIED|NOT_FOUND/i.test(reason);
   // Even on auth/400/404 in hybrid augmentation mode, falling back to local Qwen
   // keeps an autonomous local hunt alive while logging the exact sanitized reason.
+  const isPermanentAuthError =
+    status === 401 ||
+    status === 403 ||
+    /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(reason);
   return {
     fallbackable: isTransient || isAuthOrConfig,
     isRateLimit,
+    isPermanentAuthError,
     reason,
   };
 }

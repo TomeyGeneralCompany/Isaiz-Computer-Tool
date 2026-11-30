@@ -32,6 +32,8 @@ export class ControllerStageLock {
  private finalized=false;
  private sourcePreclassified=new Map<string,'indexed-options-built'|'source-unavailable'>();
  private leads=new Map<string,LeadAssessment>();
+ private inventoryIds:Set<string>|null=null;
+ private inventoriedResolved=new Set<string>();
  private analysisCertificate:AnalysisCertificate|null=null;
  private policy:{sha256:string;characters:number;pages:Array<[number,number,string]>}|null=null;
  constructor(readonly auditPolicyRequired=false){}
@@ -115,15 +117,55 @@ export class ControllerStageLock {
    if(this.finalized||!id)throw new Error('DISCOVERY_CLOSED');
    if(!this.candidates.has(id))this.candidates.set(id,null);
  }
+ /** An EXPERIMENT-stage repair may only append a fresh source-witnessed
+  * candidate for a lead in the immutable, fully analyzed source inventory.
+  * Existing candidates, read coverage, and independent completion gates stay
+  * unchanged. No unverified outcome is recorded here. */
+ registerRepairedExperiment(id:string,leadId:string,sourceSha256:string,witnesses:readonly string[]){
+   if(this.stage!=='EXPERIMENT'||!this.inventoryIds?.has(leadId)||
+     !id||this.candidates.has(id)||!(/^[a-f0-9]{64}$/).test(sourceSha256)||
+     !witnesses.length||!witnesses.some(w=>w.includes(sourceSha256)))
+     throw new Error('EXPERIMENT_REPAIR_SOURCE_WITNESS_REQUIRED: '+leadId);
+   this.candidates.set(id,null);
+ }
  noteSourcePreclassified(path:string,status:'indexed-options-built'|'source-unavailable'){
     if(this.stage!=='ANALYZE'||!this.coverage.hasIndexed(path)||this.sourcePreclassified.has(path))
       throw new Error('INVALID_SOURCE_PRECLASSIFICATION');
     this.sourcePreclassified.set(path,status);
   }
+  registerAnalysisInventory(ids:readonly string[]){
+    if(this.stage!=='ANALYZE'||this.inventoryIds)throw new Error('ANALYSIS_INVENTORY_REGISTRATION_FORBIDDEN');
+    if(ids.some(id=>!id)||new Set(ids).size!==ids.length)throw new Error('INVALID_ANALYSIS_INVENTORY');
+    this.inventoryIds=new Set(ids);
+  }
+  restoreResolvedAnalysisCandidate(id:string){
+    if(this.stage!=="ANALYZE"||!this.inventoryIds?.has(id)||this.leads.has(id))
+      throw new Error("ANALYSIS_RESTORE_CANDIDATE_INVALID: "+id);
+    this.inventoriedResolved.add(id);
+  }
+  get analysisInventoryProgress(){
+    const total=this.inventoryIds?.size||0;
+    return {total,resolved:this.inventoriedResolved.size,remaining:total-this.inventoriedResolved.size};
+  }
+  completeAnalysisBatch(){
+    if(this.stage!=='ANALYZE'||!this.inventoryIds)throw new Error('ANALYSIS_BATCH_STAGE_OR_INVENTORY_MISSING');
+    const pending=this.analysisProgress.pendingIds;
+    if(pending.length)throw new Error('ANALYSIS_BATCH_HAS_PENDING_LEADS: '+pending.length);
+    for(const [id,lead] of this.leads){
+      if(lead.state.kind==='pending')throw new Error('ANALYSIS_LEAD_UNRESOLVED: '+id);
+      this.inventoriedResolved.add(id);
+    }
+  }
+  assertAnalysisInventoryExhausted(){
+    if(!this.inventoryIds)throw new Error('ANALYSIS_INVENTORY_UNREGISTERED');
+    if(this.inventoriedResolved.size!==this.inventoryIds.size)
+      throw new Error('ANALYSIS_INVENTORY_INCOMPLETE: '+(this.inventoryIds.size-this.inventoriedResolved.size)+' candidates remain');
+  }
   registerAnalysisLead(lead:Omit<LeadAssessment,'state'|'assessedBy'>){
     if(this.stage!=='ANALYZE'||!this.coverage.hasIndexed(lead.path)||
       !/^[a-f0-9]{40}$/.test(lead.sourceCommit)||!/^[a-f0-9]{64}$/.test(lead.sourceSha256)||
-      !lead.id||!lead.selector||this.leads.has(lead.id))
+      !lead.id||!lead.selector||this.leads.has(lead.id)||
+      (this.inventoryIds!==null&&!this.inventoryIds.has(lead.id)))
       throw new Error('INVALID_ANALYSIS_LEAD');
     this.leads.set(lead.id,{...lead,state:{kind:'pending'},assessedBy:null});
   }
@@ -157,6 +199,7 @@ export class ControllerStageLock {
     if(this.stage!=='ANALYZE'||this.sourcePreclassified.size!==this.coverage.count)
       throw new Error('ANALYSIS_PRECLASSIFICATION_INCOMPLETE');
     const cert=this.analysisClosureCertificate(status,reason);
+    if(status==='complete')this.assertAnalysisInventoryExhausted();
     if(status==='complete'&&cert.pendingIds.length)
       throw new Error('ANALYSIS_INCOMPLETE: pending lead IDs '+cert.pendingIds.join(','));
     if(status==='partial'&&!reason.trim())throw new Error('ANALYSIS_PARTIAL_REASON_REQUIRED');
@@ -173,9 +216,57 @@ export class ControllerStageLock {
    this.candidates.set(id,result);
    this.reviews.set(id,false);
  }
- completeExperiments(){
+ /** The caller must have independently validated source-bound evidence for
+  * the replacement across every lead sharing the original experiment. */
+ retireVerifiedInconclusive(oldId:string,replacementId:string){
+   if(this.stage!=='EXPERIMENT'||oldId===replacementId||
+     !['observation_only','incomplete','unsupported','rejected']
+       .includes(String(this.candidates.get(oldId)))||
+     !['observed','not_observed'].includes(String(this.candidates.get(replacementId))))
+     throw new Error('INCONCLUSIVE_RETIREMENT_REQUIRES_VERIFIED_REPLACEMENT');
+   this.candidates.delete(oldId);
+   this.reviews.delete(oldId);
+ }
+ completeExperiments(certificate?:import('./deterministic/analysis-progress-store').LeadExperimentCertificate){
    if(this.stage!=='EXPERIMENT'||this.completedCount!==this.candidateCount)
      throw new Error('EXPERIMENTS_INCOMPLETE');
+   // A selected queue is a subset of the immutable source inventory.
+   // Reaching its end cannot discharge missing or inconclusive properties.
+   if(this.inventoryIds!==null&&this.inventoryIds.size>0&&this.analysisCertificate?.status!=='partial'){
+     const ids=[...this.inventoryIds].sort();
+     const digest=createHash('sha256').update(JSON.stringify(ids)).digest('hex');
+     const unavailable=certificate?.version===2?certificate.sourceUnavailable:0;
+     const unavailableIds=certificate?.version===2?certificate.sourceUnavailableIds:[];
+     const unavailableDigest=certificate?.version===2?
+       certificate.unavailabilityEvidenceDigest:"";
+     const unresolvedIds=certificate?.unresolvedIds||[];
+     const explicitlyUnresolvedIds=certificate?.explicitlyUnresolvedIds||[];
+     const pendingReasons=certificate?.pendingReasons||{};
+     if(!certificate||![1,2].includes(certificate.version)||certificate.manifestDigest!==digest||
+        certificate.total!==ids.length||
+        certificate.conclusive+unavailable+unresolvedIds.length!==ids.length||
+        unavailableIds.length!==unavailable||
+        new Set(unavailableIds).size!==unavailable||
+        unavailableIds.some(id=>!this.inventoryIds!.has(id))||
+        unresolvedIds.some(id=>!this.inventoryIds!.has(id)||unavailableIds.includes(id))||
+        new Set(unresolvedIds).size!==unresolvedIds.length||
+        JSON.stringify([...explicitlyUnresolvedIds].sort())!==JSON.stringify([...unresolvedIds].sort())||
+        unresolvedIds.some(id=>!Array.isArray(pendingReasons[id])||
+          pendingReasons[id].length===0||pendingReasons[id].some(reason=>!reason.trim()))||
+        (certificate.version===2&&!(/^[a-f0-9]{64}$/).test(unavailableDigest))||
+        !(/^[a-f0-9]{64}$/).test(certificate.evidenceDigest)||
+        certificate.evidenceCount<certificate.conclusive)
+        throw new Error('EXPERIMENT_LEAD_COVERAGE_INCOMPLETE: '+
+          (certificate?certificate.conclusive+' experimentally verified + '+
+            unavailable+' independently verified source-unavailable + '+
+            unresolvedIds.length+' explicitly unresolved / '+
+            certificate.total+' original leads':'missing completion certificate'));
+     if(this.outcomeCounts.observation_only||this.outcomeCounts.incomplete||
+        this.outcomeCounts.unsupported||this.outcomeCounts.rejected||
+        this.outcomeCounts.pending)
+       throw new Error('EXPERIMENT_INCONCLUSIVE_DISPOSITIONS: '+
+          JSON.stringify(this.outcomeCounts));
+   }
    this.advance('EXPERIMENT','REVIEW');
  }
  review(id:string){

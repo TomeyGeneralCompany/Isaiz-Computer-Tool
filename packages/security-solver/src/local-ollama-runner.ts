@@ -1,4 +1,7 @@
 import {ControllerEvidenceArchive} from './controller-evidence-archive';
+import { postOllamaChat } from "../../core/src/ollama-chat";
+import { postGeminiChat, resolveGeminiAugmentConfig, shouldUseGeminiForStage, isGeminiFallbackableError } from "../../core/src/gemini-chat";
+import { postQwenAgentJson } from "./qwen-agent-transport";
 import {ControllerStageLock,type Outcome,type AnalysisCertificate} from './controller-stage-lock';
 import {modelProfile} from './model-profile';
 import {normalizeForcedOutlineCursor} from './outline-cursor';
@@ -6,7 +9,7 @@ import {z} from "zod";
 import {javaSequenceSchema, type JavaSequence} from "./java-sequence";
 import {polyglotSequenceSchema,type PolyglotSequence} from "./polyglot-sequence";
 import {sourceGroundedSolidityProbe,sourceGroundedSolidityProbes,traceProjectErc1155Callers,type GroundedSolidityProbe} from './controller-solidity-security-probes';
-import {constructSolidityExperiments,type SourceSnapshot,type StaticLeadHint} from './controller-solidity-experiment-planner';
+import {constructSolidityExperiments,type ConstructionResult,type PreparedSecurityExperiment,type SourceSnapshot,type StaticLeadHint} from './controller-solidity-experiment-planner';
 import type {SolidityProbeDeclaration} from './solidity-probe-inputs';
 import {privilegedRoleMutationCandidate} from './solidity-security-candidates';
 import {rankTracedSourceCandidates} from './controller-source-candidates';
@@ -14,7 +17,6 @@ import { InvestigationWorkflow } from "./investigation-workflow";
 import {guidedProbeAcrossSourceChain,guidedSourceProbe} from './source-guided-probes';
 import {controllerPolyglotPlan,controllerPolyglotPlans,canonicalControllerPolyglotIntent} from './controller-polyglot-plan';
 import {declaredProbeTarget, sourceDeclarationHints, supportedJavaProbeHints, javaProbeSelectorCompatible, probeChoices} from './probe-target-validation';
-import { postQwenAgentJson } from "./qwen-agent-transport";
 import { AuditAllowance } from "./audit-allowance";
 import { AuditNavigation } from "./audit-navigation";
 import {controllerOwnedNextAction,canonicalSourceNavigationAction} from "./controller-next-action";
@@ -22,13 +24,24 @@ import { SoliditySourceIndex } from "./solidity-source-index";
 import { allocateAuditContext, compactAuditContext, compactAuditContextWithRequiredTail, auditCheckpoint, fitAuditToolOutput, latestAuditExchangeStart } from "./audit-context";
 import { soliditySequenceSchema, soliditySequenceJsonSchema, type SoliditySequence } from "./solidity-sequence";
 import { readSourcePage, searchSourcePage, listSourcePage, pageOffset, type ReadSpan } from "./source-inspection";
-import { postOllamaChat } from "../../core/src/ollama-chat";
-import { postGeminiChat, resolveGeminiAugmentConfig, shouldUseGeminiForStage, isGeminiFallbackableError } from "../../core/src/gemini-chat";
+import { buildAnalysisCandidateQueue, reconcileStagedLeadSelectors, buildProgramFactsGraph, createHostFactsAdapters, detectAvailableAdapters, driveDeterministicAuditTurn, evaluateAnalysisLead, generateHypotheses, generateRelationalHypotheses, isTestOrMockContractPath, resolveLocalModelAdapter, type ClosedLoopLeadResult, type DeterministicAnalysisResult, type EscalationCache, type ProgramFactsGraph, type SecurityHypothesis } from "./deterministic";
 import { auditActionSchema, auditProtocolPrompt, decodeAuditAction } from "./local-audit-protocol";
-import { readFile, realpath, appendFile, writeFile, rename, mkdtemp } from "node:fs/promises";
-import { resolve, relative, sep, join, dirname } from "node:path";
+import { appendFileSync } from "node:fs";
+import { appendFile, mkdtemp, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { resolve, relative, sep, join, dirname, posix } from "node:path";
 import { createHash } from "node:crypto";
 import {execFileSync} from "node:child_process";
+import {homedir} from "node:os";
+import {fileURLToPath} from "node:url";
+import {parse as parseSolidity} from '@solidity-parser/parser';
+import {AnalysisProgressStore,type CandidateCoverage} from "./deterministic/analysis-progress-store";
+import type {FixtureSearchCheckpoint} from "./deterministic/fixture-dependency-planner";
+import {sourceRepairRoutes} from "./deterministic/typed-repair-routes";
+import {repairAttemptIdentity} from "./deterministic/repair-attempt-identity";
+import {unfittedVerifierTranscript} from "./deterministic/verifier-transcript";
+import {proposeInterfaceUnavailability,independentlyReviewInterfaceUnavailability} from
+  "./deterministic/source-unavailability-verifier";
+import {resolveAcquiredConcreteImplementations,resolveAcquiredInterfaceCallers,enumerateAcquiredInheritedAbi} from "./deterministic/fixture-dependency-planner";
 
 type Message = { role: string; content: string; tool_name?: string; tool_calls?: Array<{ function: { name: string; arguments: Record<string, unknown> } }> };
 async function recordToolActivity(logFile:string,event:Record<string,unknown>):Promise<void> {
@@ -61,6 +74,7 @@ export interface LocalAuditLimits {
   prefetchReadOnly?: boolean;
   onAllowance?: (deadline:number) => Promise<void>;
   onAnalysisCertificate?: (certificate:AnalysisCertificate) => void;
+  onCandidateCoverage?: (coverage:CandidateCoverage) => void;
   onExperimentLedger?: (ledger:{selected:number;resolved:number;
     outcomes:{observed:number;observation_only:number;not_observed:number;unsupported:number;incomplete:number;rejected:number;pending:number}})=>void;
   checkpointPath?: string;
@@ -91,6 +105,22 @@ export interface LocalAuditLimits {
     Promise<{callers:string[];promoted?:{caseId:string;path:string;selector:string;kind:string}}|null>;
   staticLeads?: readonly StaticLeadHint[];
   verifyPython?: (path:string,functionName:string,kind:string,sequence?:SoliditySequence | JavaSequence | PolyglotSequence) => Promise<string>;
+}
+
+/** Progress made while the source-grounded lead inventory is being assessed.
+ * The no-progress guard must include this state: valid assess/defer actions are
+ * deliberately refunded from the bounded retry budget and do not change the
+ * generic probe counters below. */
+export function analysisProgressFingerprint(state:{
+  selected:number;assessed:number;deferred:number;blocked:number;
+  pendingIds:readonly string[];inventoryResolved:number;inventoryRemaining:number;
+  candidateAssessed:number;candidateRemaining:number;processedBatches:number;
+}):string {
+  return JSON.stringify([
+    state.selected,state.assessed,state.deferred,state.blocked,[...state.pendingIds].sort(),
+    state.inventoryResolved,state.inventoryRemaining,state.candidateAssessed,
+    state.candidateRemaining,state.processedBatches,
+  ]);
 }
 
 /**
@@ -148,44 +178,66 @@ export function prioritizeSolidityStagedPlans<T extends {id:string;plan:{path:st
     else if(entry.base>=40)tiers.tier3++;
     else tiers.tier4++;
   }
-  const tier4PerPath=new Map<string,number>();
-  const capTier4=scored.length>16;
-  const selected:T[]=[];
-  let droppedTier4Count=0;
-  for(const entry of scored){
-    if(capTier4 && entry.base<=10){
-      const count=tier4PerPath.get(entry.item.plan.path)||0;
-      if(count>=3){
-        droppedTier4Count++;
-        continue;
-      }
-      tier4PerPath.set(entry.item.plan.path,count+1);
-    }
-    selected.push(entry.item);
-  }
-  return {selected,droppedTier4Count,tiers};
+  // Priority controls order, not total eligibility. Previously the per-file
+  // Tier 4 cap silently discarded valid source-grounded experiments.
+  const selected=scored.map(entry=>entry.item);
+  return {selected,droppedTier4Count:0,tiers};
 }
 
 export function controllerGroundedSolidityOptions(
   path:string,source:string,menu:SolidityProbeDeclaration[],
   snapshots:readonly SourceSnapshot[],repositoryCommit:string|null,
-  staticLeads?:readonly StaticLeadHint[]
+  staticLeads?:readonly StaticLeadHint[],
+  options?:{skipFinancialInvariants?:boolean},
+  graph?:ProgramFactsGraph
 ):Array<{selector:string;probe:GroundedSolidityProbe}> {
+  if(!graph) {
+    const peers=snapshots.map(s=>({path:s.path,source:s.content}));
+    const legacy=sourceGroundedSolidityProbes(source,menu,{path,peers});
+    if(!repositoryCommit)return legacy;
+    const eligible=new Map(legacy.map(item=>[item.selector,item]));
+    const seen=new Set<string>();
+    for(const entry of menu) {
+      if(entry.operation!=='send'||seen.has(entry.selector))continue;
+      seen.add(entry.selector);
+      if(eligible.has(entry.selector))continue;
+      const candidate=constructSolidityExperiments({
+        repositoryCommit,targetPath:path,targetSelector:entry.selector,
+        sources:snapshots,declarations:menu,skipLegacy:true,
+        skipFinancialInvariants:options?.skipFinancialInvariants,staticLeads
+      });
+      if(!candidate.ok)continue;
+      const constructed=candidate.experiments[0];
+      if(!constructed||constructed.selector!==entry.selector)continue;
+      eligible.set(entry.selector,{selector:entry.selector,probe:{
+        hypothesis:constructed.hypothesis,sequence:constructed.sequence,
+        guardedConsumer:''
+      }});
+    }
+    return [...eligible.values()];
+  }
   const peers=snapshots.map(s=>({path:s.path,source:s.content}));
   const legacy=sourceGroundedSolidityProbes(source,menu,{path,peers});
   if(!repositoryCommit)return legacy;
-  const eligible=new Map(legacy.map(item=>[item.selector,item]));
+  const eligible=new Map<string,{selector:string;probe:GroundedSolidityProbe}>();
   const seen=new Set<string>();
   for(const entry of menu) {
     if(entry.operation!=='send'||seen.has(entry.selector))continue;
     seen.add(entry.selector);
-    if(eligible.has(entry.selector))continue;
+    // Production plans must have a matched deterministic source hypothesis;
+    // legacy probe candidates are not admitted on their own.
+    const hypotheses=evaluateAnalysisLead(graph,{leadId:`${path}:${entry.selector}`,
+      path,selector:entry.selector,sourceEvidence:`${path}:${entry.selector}`}).matchedHypotheses;
+    if(!hypotheses.length)continue;
     const candidate=constructSolidityExperiments({
       repositoryCommit,targetPath:path,targetSelector:entry.selector,
-      sources:snapshots,declarations:menu,skipLegacy:true,staticLeads
+      sources:snapshots,declarations:menu,skipLegacy:true,
+      skipFinancialInvariants:options?.skipFinancialInvariants,staticLeads,
+      hypotheses,
     });
     if(!candidate.ok)continue;
-    const constructed=candidate.experiments[0];
+    const constructed=candidate.experiments.find(exp=>exp.hypothesisId&&
+      hypotheses.some(hypothesis=>hypothesis.id===exp.hypothesisId));
     if(!constructed||constructed.selector!==entry.selector)continue;
     eligible.set(entry.selector,{selector:entry.selector,probe:{
       hypothesis:constructed.hypothesis,sequence:constructed.sequence,
@@ -211,14 +263,13 @@ export async function runLocalAudit(
   if(limits.productionWorkflow && (!structured || !limits.verifyPython || limits.actionConstraints))
     throw new Error("Production workflow requires JSON protocol, source probes and no fixture constraints");
   const workflow=limits.productionWorkflow ? new InvestigationWorkflow() : undefined;
-  const adapter=process.env.LOCAL_MODEL_ADAPTER || 'ollama';
-  if(!['ollama','qwen-agent','gemini'].includes(adapter))throw new Error('Unknown LOCAL_MODEL_ADAPTER');
-  if(adapter==='qwen-agent'&&!structured)throw new Error('Qwen-Agent adapter requires JSON action protocol');
+  const adapter=resolveLocalModelAdapter();
   const geminiConfig=resolveGeminiAugmentConfig();
-  if(adapter==='gemini'&&!geminiConfig.apiKey)throw new Error('LOCAL_MODEL_ADAPTER=gemini requires GEMINI_API_KEY');
+  if(adapter==="gemini" && !geminiConfig.apiKey)throw new Error("LOCAL_MODEL_ADAPTER=gemini requires GEMINI_API_KEY");
   let geminiAugmentCalls=0;
   let geminiCooldownUntil=0;
-  let geminiEscalationReason='';
+  let geminiEscalationReason="";
+  let geminiPermanentlyDisabled=false;
   let successfulReads = 0;
   let rejectedRequiredProbeFinals = 0;
   let controllerAutoReadCount = 0;
@@ -285,6 +336,38 @@ export async function runLocalAudit(
   const analyzeApprovedIds=new Set<string>();
   type AnalysisPacket={id:string;path:string;selector:string;sourceEvidence:string;sourceSha256:string;sourceCommit:string;sourceExcerpt:string;excerptStart:number;truncated:boolean};
   const analysisPackets=new Map<string,AnalysisPacket>();
+  const deterministicEscalationCache:EscalationCache=new Map();
+  let deterministicProgramGraph:ProgramFactsGraph|null=null;
+  let deterministicSourceSnapshots:SourceSnapshot[]=[];
+  const hypothesisCache=new Map<string,SecurityHypothesis[]>();
+  let generatedHypothesesCache:SecurityHypothesis[]|null=null;
+  const hypothesesForLead=(path:string,selector:string,sourceEvidence=`${path}:${selector}`)=>{
+    if(!deterministicProgramGraph)return [] as SecurityHypothesis[];
+    const key=path+'\u0000'+selector;
+    const cached=hypothesisCache.get(key);if(cached)return cached;
+    const matched=evaluateAnalysisLead(deterministicProgramGraph,{leadId:key,path,selector,
+      sourceEvidence}).matchedHypotheses;
+    hypothesisCache.set(key,matched);return matched;
+  };
+  const hypothesesForConcreteTarget=(target:{path:string;selector:string;witness:string})=>{
+    if(!deterministicProgramGraph)return [] as SecurityHypothesis[];
+    const proof=/^(.*):([a-f0-9]{64}):(\d+):(\d+)$/.exec(target.witness);
+    if(!proof)return [] as SecurityHypothesis[];
+    const method=target.selector.slice(target.selector.lastIndexOf('.')+1).split('(')[0];
+    generatedHypothesesCache??=generateHypotheses(deterministicProgramGraph);
+    return generatedHypothesesCache.filter(hypothesis=>hypothesis.language==='solidity'&&
+      hypothesis.file===proof[1]&&
+      hypothesis.selector.slice(hypothesis.selector.lastIndexOf('.')+1).split('(')[0]===method&&
+      hypothesis.witnesses.some(witness=>witness.file===proof[1]&&
+        witness.line>=Number(proof[3])&&witness.line<=Number(proof[4])));
+  };
+  const deterministicDeclarationsCache=new Map<string,SolidityProbeDeclaration[]>();
+  let analysisInventoryMeta={inventoryTotal:0,admittedCount:0,queuedRemaining:0,blockedCount:0};
+  let analysisProgressStore:AnalysisProgressStore|null=null;
+  let analysisBatchSize=18;
+  let analysisPerFileCap=4;
+  let analysisTurnBudget=24;
+  const analysisResults=new Map<string,DeterministicAnalysisResult>();
   const nextAnalysisPacket=()=>stageLock?.analysisLeads.find(x=>x.state.kind==='pending');
   // Current controller instruction is reconstructed from stage-owned state for
   // every inference, not carried as disposable conversational history.
@@ -315,15 +398,579 @@ export async function runLocalAudit(
       'Do not finalize_analysis while any lead remains pending. '+
       'This excerpt is source evidence, not proof of exploitability. /no_think';
   };
+  const admitNextAnalysisBatch=async():Promise<number>=>{
+    if(!analysisProgressStore||!stageLock||stageLock.currentStage!=="ANALYZE")
+      throw new Error("ANALYSIS_BATCH_CONTROLLER_NOT_READY");
+    const batch=analysisProgressStore.nextBatch(analysisBatchSize,analysisPerFileCap);
+    if(!batch.length)return 0;
+    for(const cand of batch){
+      stageLock.registerAnalysisLead({
+        id:cand.id,sourceCommit:cand.sourceCommit,sourceSha256:cand.sourceSha256,
+        path:cand.path,selector:cand.selector,
+      });
+      analysisPackets.set(cand.id,{
+        id:cand.id,path:cand.path,selector:cand.selector,
+        sourceCommit:cand.sourceCommit,sourceSha256:cand.sourceSha256,
+        sourceEvidence:cand.sourceEvidence,sourceExcerpt:cand.sourceExcerpt,
+        excerptStart:cand.excerptStart,truncated:cand.truncated,
+      });
+      await appendFile(logFile,"[ANALYSIS_LEAD_SELECTED] "+JSON.stringify({
+        id:cand.id,path:cand.path,selector:cand.selector,
+        sourceCommit:cand.sourceCommit,sourceSha256:cand.sourceSha256,
+        sourceEvidence:cand.sourceEvidence,priority:cand.priority,
+        staticLeadIds:cand.staticLeadIds,selectionReasons:cand.selectionReasons,
+        batch:analysisProgressStore.processedBatches+1,
+      })+"\n");
+    }
+    analyzeModelPending=true;
+    analyzeTurnsRemaining=Math.max(analysisTurnBudget,batch.length+6);
+    analysisInventoryMeta.admittedCount+=batch.length;
+    analysisInventoryMeta.queuedRemaining=analysisProgressStore.remaining;
+    await analysisProgressStore.save();
+    await appendFile(logFile,"[ANALYSIS_BATCH_STARTED] "+JSON.stringify({
+      batch:analysisProgressStore.processedBatches+1,
+      admitted:batch.length,queuedRemaining:analysisProgressStore.remaining,
+      turnsAvailable:analyzeTurnsRemaining,
+    })+"\n");
+    return batch.length;
+  };
+  // Reusable source-bound repair pass: never closes a lead without verifier evidence.
+  const repairOutstandingLeadExperiments=async(phase:"initial"|"post-experiment"):Promise<number>=>{
+    if(!analysisProgressStore||!stageLock||
+      (stageLock.currentStage!=="ANALYZE"&&stageLock.currentStage!=="EXPERIMENT"))
+      throw new Error("EXPERIMENT_REPAIR_STAGE_INVALID");
+    const sourceRepairBatch=analysisProgressStore.nextRepairBatch(analysisProgressStore.records.size);
+    // A completed repair attempt belongs to both the acquired source SHA and
+    // the controller implementation revision. After a code repair, the laptop
+    // must not skip 241 previously failed source-construction attempts merely
+    // because the old checkpoint recorded an identical source hash.
+    let implementationRevision=String(process.env.GITHUB_SHA||"").trim();
+    if(!/^[a-f0-9]{40}$/.test(implementationRevision)){
+      try{implementationRevision=execFileSync("git",["rev-parse","HEAD"],
+        {cwd:process.cwd(),encoding:"utf8",timeout:5000}).trim();}
+      catch{implementationRevision="unversioned";}
+    }
+    const strategyBase="source-fixture-property-engine-v3:"+implementationRevision+":"+phase;
+    const relationalUnresolvedBySelector=new Map<string,Set<string>>();
+    if(deterministicProgramGraph){
+      for(const rel of generateRelationalHypotheses(deterministicProgramGraph)){
+        for(const ep of rel.entrypoints){
+          const bucket=relationalUnresolvedBySelector.get(ep)||new Set<string>();
+          for(const prereq of rel.unresolvedPrerequisites)bucket.add(prereq);
+          relationalUnresolvedBySelector.set(ep,bucket);
+        }
+      }
+    }
+    let repairAdded=0,repairBlocked=0;
+    for(const [repairIndex,lead] of sourceRepairBatch.entries()){
+      const record=analysisProgressStore.records.get(lead.id)!;
+      const leadRepairStartedAt=Date.now();
+      await appendFile(logFile,"[EXPERIMENT_REPAIR_LEAD_STARTED] "+JSON.stringify({
+        phase,index:repairIndex+1,total:sourceRepairBatch.length,
+        leadId:lead.id,path:lead.path,selector:lead.selector,
+        sourceSha256:lead.sourceSha256})+"\n");
+      // Re-enter repair when independently observed EVM evidence, an actual
+      // inconclusive attempt or a newly identified source obligation changes
+      // the state. A repeated no-op with identical source/obligations remains
+      // suppressed; controller responses cannot manufacture the fingerprint.
+      const strategy=strategyBase+":"+repairAttemptIdentity(record);
+      if(deterministicProgramGraph){
+        const freshRel=relationalUnresolvedBySelector.get(lead.selector)||new Set<string>();
+        if(analysisProgressStore.reconcileRelationalPrerequisites(lead.id,freshRel)&&
+          analysisProgressStore.records.get(lead.id)?.lifecycle==="experiment_completed"){
+          continue;
+        }
+      }
+      if(record.repairAttempts?.some(x=>x.strategy===strategy&&
+          x.sourceSha256===record.sourceSha256))continue;
+      const declarations=deterministicDeclarationsCache.get(lead.path)||[];
+      if(!declarations.length){
+        const reason="missing_source_declarations";
+        analysisProgressStore.noteRepairAttempt(lead.id,strategy,reason);
+        await appendFile(logFile,"[EXPERIMENT_REPAIR_LEAD_DONE] "+JSON.stringify({
+          phase,index:repairIndex+1,total:sourceRepairBatch.length,
+          leadId:lead.id,status:"blocked",reason,
+          elapsedMs:Date.now()-leadRepairStartedAt})+"\n");
+        await appendFile(logFile,"[EXPERIMENT_REPAIR_BLOCKED] "+JSON.stringify({
+          leadId:lead.id,path:lead.path,selector:lead.selector,reason,
+          sourceSha256:lead.sourceSha256})+"\n");
+        repairBlocked++;
+        continue;
+      }
+      const leadHypotheses=analysisResults.get(lead.id)?.decision.matchedHypotheses||
+        hypothesesForLead(lead.path,lead.selector,lead.sourceEvidence);
+      const constructFixtureSlice=(checkpoint?:FixtureSearchCheckpoint)=>constructSolidityExperiments({
+          repositoryCommit:lead.sourceCommit,targetPath:lead.path,
+          targetSelector:lead.selector,sources:deterministicSourceSnapshots,
+          declarations,staticLeads:limits.staticLeads||[],
+          hypotheses:leadHypotheses,
+          fixtureSearchCheckpoint:checkpoint,fixtureSearchNodeBudget:512,
+        });
+      let constructed:ConstructionResult;
+      try{constructed=constructFixtureSlice(record.fixtureSearchCheckpoint);}
+      catch(error){
+        const message=String((error as Error)?.message||error);
+        if(!record.fixtureSearchCheckpoint||!/^FIXTURE_SEARCH_CHECKPOINT_/.test(message))throw error;
+        await appendFile(logFile,"[FIXTURE_SEARCH_CHECKPOINT_RESET] "+JSON.stringify({
+          leadId:lead.id,selector:lead.selector,reason:message,
+          previousDigest:record.fixtureSearchCheckpoint.inventoryDigest})+"\n");
+        analysisProgressStore.setFixtureSearchCheckpoint(lead.id,undefined);
+        await analysisProgressStore.save();
+        constructed=constructFixtureSlice();
+      }
+      const resumedFixtureExperiments:PreparedSecurityExperiment[]=[];
+      let priorFixtureCheckpoint=record.fixtureSearchCheckpoint?.checksum;
+      while(!constructed.ok&&constructed.code==="FIXTURE_ENUMERATION_INCOMPLETE"&&
+        constructed.fixtureSearchCheckpoint){
+        if(constructed.partialExperiments?.length)
+          resumedFixtureExperiments.push(...constructed.partialExperiments);
+        const checkpoint=constructed.fixtureSearchCheckpoint;
+        if(checkpoint.checksum===priorFixtureCheckpoint){
+          await appendFile(logFile,"[FIXTURE_SEARCH_RESUME_STALLED] "+JSON.stringify({
+            leadId:lead.id,selector:lead.selector,checksum:checkpoint.checksum,
+            exploredNodes:checkpoint.exploredNodes,frontier:checkpoint.pending.length})+"\n");
+          break;
+        }
+        analysisProgressStore.setFixtureSearchCheckpoint(lead.id,checkpoint);
+        await analysisProgressStore.save();
+        priorFixtureCheckpoint=checkpoint.checksum;
+        constructed=constructFixtureSlice(checkpoint);
+      }
+      if(resumedFixtureExperiments.length){
+        if(constructed.ok)constructed={...constructed,
+          experiments:[...new Map([...resumedFixtureExperiments,
+            ...constructed.experiments].map(experiment=>[experiment.id,experiment])).values()]};
+        else constructed={...constructed,partialExperiments:[...new Map([
+          ...resumedFixtureExperiments,...(constructed.partialExperiments||[])]
+          .map(experiment=>[experiment.id,experiment])).values()]};
+      }
+      analysisProgressStore.setFixtureSearchCheckpoint(lead.id,
+        !constructed.ok&&constructed.code==="FIXTURE_ENUMERATION_INCOMPLETE"?
+          constructed.fixtureSearchCheckpoint:undefined);
+      await analysisProgressStore.save();
+      await appendFile(logFile,"[EXPERIMENT_REPAIR_LEAD_DONE] "+JSON.stringify({
+        phase,index:repairIndex+1,total:sourceRepairBatch.length,
+        leadId:lead.id,status:constructed.ok?"constructed":"blocked",
+        code:constructed.ok?undefined:constructed.code,
+        experiments:constructed.ok?constructed.experiments.length:
+          constructed.partialExperiments?.length||0,
+        elapsedMs:Date.now()-leadRepairStartedAt})+"\n");
+      const partialIds=new Set<string>();
+      const successful=constructed.ok?[constructed]:[];
+      if(!constructed.ok&&constructed.partialExperiments?.length){
+        successful.push({ok:true as const,experiments:constructed.partialExperiments});
+        for(const exp of constructed.partialExperiments)partialIds.add(exp.id);
+        await appendFile(logFile,"[EXPERIMENT_PARTIAL_CONSTRUCTION] "+
+          JSON.stringify({leadId:lead.id,path:lead.path,selector:lead.selector,
+            executable:constructed.partialExperiments.length,
+            blocked:constructed.code,detail:constructed.detail.slice(0,420)})+"\n");
+      }
+      const callerOnly=new Set<string>();
+      const altFailures:string[]=[];
+      // A lead may have one completed source-grounded property while another
+      // independent property remains blocked. Do not stop exploring inherited
+      // or caller implementations merely because one constructor succeeded.
+      // Exactly typed outstanding prerequisites, not model text or a generic
+      // name heuristic, determine the remaining deterministic repair routes.
+      const persisted=record.properties.filter(p=>
+        p.state==="prerequisites_pending"||p.unresolvedPrerequisites.length>0)
+        .flatMap(p=>p.unresolvedPrerequisites);
+      const initialCategory=!constructed.ok&&
+        constructed.unresolvedCategory!=="unavailable_replay_capability"?
+        constructed.unresolvedCategory:null;
+      const routes=sourceRepairRoutes(initialCategory,persisted,constructed.ok);
+      const categories=routes.categories;
+      const needsAdditionalResolution=routes.hasUnresolved;
+      const recoverConcrete=routes.concrete;
+      const recoverCaller=routes.callers;
+      const rootSource=deterministicSourceSnapshots.find(source=>
+        source.path===lead.path&&source.sha256===lead.sourceSha256);
+      if(needsAdditionalResolution&&rootSource){
+        await appendFile(logFile,"[EXPERIMENT_REPAIR_ROUTES] "+JSON.stringify({
+          leadId:lead.id,categories,
+          previouslyVerifiedProperties:record.properties.filter(p=>p.state==="test_completed").length,
+          routes:[...(recoverConcrete?["concrete_source"]:[]),
+            ...(recoverCaller?["acquired_interface_callers"]:[])],
+          sourceSha256:lead.sourceSha256})+"\n");
+      }
+      if(rootSource&&recoverConcrete){
+        if(rootSource){
+          const method=lead.selector.split(".").pop()||"";
+          const abstractContract=lead.selector.slice(0,lead.selector.lastIndexOf("."));
+          const concrete=resolveAcquiredConcreteImplementations(rootSource,
+            abstractContract,method,deterministicSourceSnapshots);
+          // Exhaust the full acquired implementation inventory. This is the
+          // deterministic recovery path for unresolved interface/abstract
+          // leads; a fixed prefix here silently leaves later concrete source
+          // families unexamined on every run.
+          for(const target of concrete){
+            // SoliditySourceIndex may omit inherited public methods because
+            // they aren't declared in the subclass file. The verified base's
+            // AST signature is still in the compiled subclass ABI.
+            const discovered=deterministicDeclarationsCache.get(target.path)||[];
+            // Every inherited method supplied to the subclass menu comes
+            // from an authenticated actual acquired base declaration. This
+            // includes source-proven ownership getters and prerequisite
+            // transfer methods, not only the single abstract target method.
+            const acquiredBaseAbi=enumerateAcquiredInheritedAbi(rootSource,
+              abstractContract,target.contract,deterministicSourceSnapshots);
+            const implMenu=[...discovered];
+            for(const method of acquiredBaseAbi){
+              if(!implMenu.some(d=>d.selector===method.selector&&
+                d.operation===method.operation&&
+                JSON.stringify(d.inputs)===JSON.stringify(method.inputs)))
+                implMenu.push({selector:method.selector,
+                  operation:method.operation,inputs:method.inputs});
+            }
+            if(!implMenu.some(d=>d.selector===target.selector&&
+              d.operation===target.operation&&
+              JSON.stringify(d.inputs)===JSON.stringify(target.inputs)))
+              implMenu.push({selector:target.selector,operation:target.operation,
+                inputs:target.inputs});
+            const candidate=constructSolidityExperiments({
+              repositoryCommit:lead.sourceCommit,targetPath:target.path,
+              targetSelector:target.selector,sources:deterministicSourceSnapshots,
+              declarations:implMenu,staticLeads:limits.staticLeads||[],
+              hypotheses:hypothesesForConcreteTarget(target),
+            });
+            if(candidate.ok)successful.push(candidate);
+            else {
+              if(candidate.partialExperiments?.length){
+                successful.push({ok:true as const,experiments:candidate.partialExperiments});
+                for(const exp of candidate.partialExperiments)partialIds.add(exp.id);
+              }
+              altFailures.push(target.selector+":"+candidate.code+":"+candidate.detail.slice(0,180));
+            }
+          }
+          await appendFile(logFile,"[EXPERIMENT_CONCRETE_RESOLUTION] "+JSON.stringify({
+            leadId:lead.id,abstractSelector:lead.selector,
+            candidates:concrete.map(x=>({selector:x.selector,path:x.path,sourceSha256:x.sourceSha256})),
+            executable:successful.length,failures:altFailures})+"\n");
+        }
+      }
+      // Interface declarations carry no executable body. Follow an exact
+      // acquired import and source callsite into a concrete consumer, then
+      // test the consumer's own source-derived obligation. This is caller-side
+      // evidence, not an assertion about an unavailable external protocol.
+      if(rootSource&&recoverCaller){
+        const source=rootSource;
+        if(source){
+          const cut=lead.selector.lastIndexOf(".");
+          const contractName=lead.selector.slice(0,cut);
+          const method=lead.selector.slice(cut+1);
+          const callers=resolveAcquiredInterfaceCallers(source,
+            contractName,method,deterministicSourceSnapshots);
+          // Caller recovery is source-bounded by the acquired inventory, so
+          // process every proven caller instead of treating the first 32 as
+          // the complete set.
+          for(const caller of callers){
+            const menu=deterministicDeclarationsCache.get(caller.path)||[];
+            if(!menu.some(d=>d.selector===caller.selector&&d.operation==="send")){
+              altFailures.push(caller.selector+":caller_send_declaration_missing");
+              continue;
+            }
+            const candidate=constructSolidityExperiments({
+              repositoryCommit:lead.sourceCommit,targetPath:caller.path,
+              targetSelector:caller.selector,sources:deterministicSourceSnapshots,
+              declarations:menu,staticLeads:limits.staticLeads||[],
+              hypotheses:hypothesesForLead(caller.path,caller.selector,
+                `${caller.path}:${caller.selector}`),
+            });
+            if(candidate.ok||candidate.partialExperiments?.length){
+              if(candidate.ok)successful.push(candidate);
+              else {
+                successful.push({ok:true as const,experiments:candidate.partialExperiments!});
+                for(const exp of candidate.partialExperiments!)partialIds.add(exp.id);
+              }
+              callerOnly.add(caller.path+":"+caller.selector);
+            }else altFailures.push(caller.selector+":"+candidate.code+":"+candidate.detail.slice(0,160));
+          }
+          if(callers.length)await appendFile(logFile,
+            "[EXPERIMENT_INTERFACE_CALLERS] "+JSON.stringify({
+              leadId:lead.id,interfaceSelector:lead.selector,
+              callers:callers.map(x=>({path:x.path,selector:x.selector,
+                receiver:x.receiver,sourceSha256:x.sourceSha256,
+                witness:x.witness})),
+              executable:successful.length})+"\n");
+        }
+      }
+      if(!successful.length){
+        const reason=constructed.ok?"no_constructed_experiment":
+          constructed.code+":"+constructed.detail.slice(0,420)+
+            (altFailures.length?"; concrete: "+altFailures.join("; ").slice(0,350):"");
+        const completedStrategy=strategyBase+":"+repairAttemptIdentity(
+          analysisProgressStore.records.get(lead.id)!);
+        analysisProgressStore.noteRepairAttempt(lead.id,completedStrategy,reason);
+        await appendFile(logFile,"[EXPERIMENT_REPAIR_BLOCKED] "+JSON.stringify({
+          leadId:lead.id,path:lead.path,selector:lead.selector,reason,
+          sourceSha256:lead.sourceSha256})+"\n");
+        repairBlocked++;
+        continue;
+      }
+      let added=0;
+      for(const built of successful)for(const exp of built.experiments){
+        const plan={action:"plan_probe" as const,path:exp.path,query:exp.selector,
+          answer:"solidity_sequence",hypothesis:exp.hypothesis,sequence:exp.sequence};
+        const preexisting=stagedPlans.find(x=>x.plan.path===plan.path &&
+          x.plan.query===plan.query && x.plan.hypothesis===plan.hypothesis &&
+          JSON.stringify(x.plan.sequence)===JSON.stringify(plan.sequence));
+        const witnesses=[lead.sourceEvidence,
+          ...exp.witnesses.map(w=>[w.path,w.sourceSha256,w.start,w.end,w.symbol].join(":"))];
+        const id=preexisting?.id||JSON.stringify([exp.path,exp.selector,plan.answer,"repair",exp.id]);
+        const limitedToCaller=callerOnly.has(exp.path+":"+exp.selector);
+        const propertyId=limitedToCaller?
+          createHash("sha256").update(JSON.stringify([
+            lead.id,"caller_scope",exp.hypothesisId||null,exp.securityProperty,witnesses])).digest("hex"):
+          exp.hypothesisId||createHash("sha256").update(JSON.stringify([
+            lead.id,exp.securityProperty,witnesses])).digest("hex");
+        const alreadyLinked=analysisProgressStore.records.get(lead.id)?.properties
+          .some(p=>p.id===propertyId&&p.experimentIds.includes(id));
+        if(alreadyLinked)continue;
+        if(!preexisting){
+          if(phase==="post-experiment")stageLock.registerRepairedExperiment(id,lead.id,lead.sourceSha256,witnesses);
+          else stageLock.discover(id);
+          stagedPlans.push({id,plan});
+        }
+        // Caller integration does not discharge the interface's missing
+        // production implementation. Only source-proven concrete inheritance
+        // may replace that missing-fixture obligation.
+        analysisProgressStore.addRepairExperiment(lead.id,propertyId,id,witnesses,
+          exp.path!==lead.path&&!limitedToCaller,!partialIds.has(exp.id));
+        added++;
+        if(!preexisting)repairAdded++;
+        await appendFile(logFile,"[EXPERIMENT_REPAIR_PLANNED] "+JSON.stringify({
+          leadId:lead.id,experimentId:id,property:exp.securityProperty,
+          reused:!!preexisting,scope:limitedToCaller?"caller_integration":"concrete_source",
+          sourceSha256:lead.sourceSha256,witnesses:witnesses.length})+"\n");
+      }
+      const completedStrategy=strategyBase+":"+repairAttemptIdentity(
+        analysisProgressStore.records.get(lead.id)!);
+      analysisProgressStore.noteRepairAttempt(lead.id,completedStrategy,
+        added?("new_experiments:"+added):"no_distinct_sourced_experiment");
+      if(!added){
+        await appendFile(logFile,"[EXPERIMENT_REPAIR_BLOCKED] "+JSON.stringify({
+          leadId:lead.id,path:lead.path,selector:lead.selector,
+          reason:"no_distinct_sourced_experiment",
+          sourceSha256:lead.sourceSha256})+"\n");
+        repairBlocked++;
+      }
+    }
+    await analysisProgressStore.save();
+    await appendFile(logFile,"[EXPERIMENT_REPAIR_RECONCILIATION] "+JSON.stringify({
+      strategy:strategyBase,phase,examined:sourceRepairBatch.length,added:repairAdded,blocked:repairBlocked,
+      unresolved:analysisProgressStore.experimentCertificate.unresolvedIds.length})+"\n");
+    return repairAdded;
+  };
+  /** After exhausting distinct source-backed recovery routes, inspect the
+   * complete READ-verified acquired inventory for exact nondeployable
+   * interface entrypoints. This NEVER manufactures an experiment result.
+   * Only independent checked source evidence can create the separate
+   * source_unavailable disposition; every other lead remains unresolved.
+   */
+  const certifyUnavailableInterfaces=async():Promise<number>=>{
+    if(!analysisProgressStore||!stageLock||
+      stageLock.currentStage!=="EXPERIMENT"||!stageLock.coverage.allComplete)
+      return 0;
+    const expected=(limits.initialSourcePaths||[])
+      .filter(p=>p.endsWith(".sol")).sort();
+    const actual=deterministicSourceSnapshots.map(s=>s.path).sort();
+    // The acquired inventory must be complete, not the subset that happened
+    // to parse or was convenient to inspect in a given repair turn.
+    if(new Set(expected).size!==expected.length||
+      JSON.stringify(expected)!==JSON.stringify(actual)){
+      await appendFile(logFile,"[SOURCE_UNAVAILABLE_REVIEW_SKIPPED] "+
+        JSON.stringify({reason:"acquired_source_inventory_incomplete",
+          expected:expected.length,available:actual.length})+"\n");
+      return 0;
+    }
+    let verified=0,rejected=0;
+    for(const lead of analysisProgressStore.candidates){
+      const record=analysisProgressStore.records.get(lead.id);
+      if(!record||record.lifecycle==="source_unavailable"||
+        record.lifecycle==="queued"||record.lifecycle==="admitted"||
+        record.lifecycle==="analyzing"||record.lifecycle==="experiment_completed"||
+        record.properties.some(p=>p.state==="test_completed"))continue;
+      const proposed=proposeInterfaceUnavailability(
+        lead,deterministicSourceSnapshots,expected);
+      if(!proposed)continue;
+      const reviewed=independentlyReviewInterfaceUnavailability(
+        proposed,deterministicSourceSnapshots,expected);
+      if(!reviewed){rejected++;continue;}
+      try{
+        analysisProgressStore.recordSourceUnavailable(lead.id,reviewed,
+          deterministicSourceSnapshots,expected);
+      }catch(e){
+        rejected++;
+        await appendFile(logFile,"[SOURCE_UNAVAILABLE_REVIEW_REJECTED] "+
+          JSON.stringify({leadId:lead.id,error:String(e)})+"\n");
+        continue;
+      }
+      verified++;
+      await appendFile(logFile,"[SOURCE_UNAVAILABLE_INDEPENDENTLY_VERIFIED] "+
+        JSON.stringify({leadId:lead.id,selector:lead.selector,
+          sourceSha256:lead.sourceSha256,
+          acquiredInventoryDigest:reviewed.acquiredInventoryDigest,
+          verifierDigest:reviewed.verifierDigest,
+          independentReviewDigest:reviewed.independentReviewDigest,
+          evidenceId:reviewed.evidenceId})+"\n");
+    }
+    if(verified)await analysisProgressStore.save();
+    await appendFile(logFile,"[SOURCE_UNAVAILABLE_RECONCILIATION] "+
+      JSON.stringify({verified,rejected,experimentConclusive:
+        analysisProgressStore.experimentCertificate.conclusive,
+        stillUnresolved:analysisProgressStore.experimentCertificate.unresolvedIds.length})+"\n");
+    return verified;
+  };
   const closeAnalysis=async(status:'complete'|'partial',reason='')=>{
     if(!stageLock||stageLock.currentStage!=='ANALYZE')return;
-    const cert=stageLock.analysisClosureCertificate(status,reason);
-    stageLock.completeAnalysis(status,reason);
+    if(!analysisProgressStore)throw new Error("ANALYSIS_PROGRESS_STORE_MISSING");
+    // An exhausted turn budget or missing analytical evidence is a suspended
+    // investigation, never a successful REPORT with abandoned candidates.
+    if(status!=="complete"){
+      await analysisProgressStore.save();
+      if(adapter==="deterministic"){
+        await appendFile(logFile,"[ANALYSIS_SUSPENDED] "+JSON.stringify({
+          reason,pendingIds:stageLock.analysisProgress.pendingIds,
+          remainingInventory:analysisProgressStore.remaining,
+        })+"\n");
+        throw new Error("ANALYSIS_INCOMPLETE_SUSPENDED: "+reason);
+      }
+      await repairOutstandingLeadExperiments("initial");
+      limits.onCandidateCoverage?.(analysisProgressStore.counts);
+      const partialCert=stageLock.analysisClosureCertificate("partial",reason||"model_analysis_partial");
+      stageLock.completeAnalysis("partial",reason||"model_analysis_partial");
+      limits.onAnalysisCertificate?.(partialCert);
+      analyzeModelPending=false;analyzeTurnsRemaining=0;
+      await appendFile(logFile,"[ANALYSIS_COMPLETE] "+JSON.stringify({
+        ...partialCert,batchCoverage:"partial",inventoryCoverage:"partial",
+        inventoryTotal:analysisProgressStore.records.size,
+        admittedCount:analysisProgressStore.assessed,
+        queuedRemaining:analysisProgressStore.remaining,
+        blockedCount:analysisInventoryMeta.blockedCount,
+        candidates:stageLock.candidateCount,modelAdded:analyzeApprovedIds.size,
+        processedBatches:analysisProgressStore.processedBatches,
+      })+"\n");
+      await appendFile(logFile,"[STAGE_UNLOCK] ANALYZE -> EXPERIMENT\n");
+      return;
+    }
+    if(adapter==="deterministic")stageLock.completeAnalysisBatch();
+    for(const lead of stageLock.analysisLeads){
+      const record=analysisProgressStore.records.get(lead.id);
+      if(!record||record.lifecycle==="queued")continue;
+      if(["analysis_exhausted","dependencies_pending","experiment_pending","experiment_completed","blocked"].includes(record.lifecycle))continue;
+      const detail=analysisResults.get(lead.id);
+      // Candidate experiment identity must match the actual stage-owned queue,
+      // not the offline planner's separate SHA identifier.
+      const constructed=detail?.experimentCandidates||[];
+      // Some source-grounded plans are admitted during READ before detailed
+      // ANALYZE property construction. They still belong to the exact immutable
+      // lead selector; never orphan successful EVM proof merely because the
+      // later planner assigned a different hash to the same source operation.
+      const scheduled=stagedPlans.filter(entry=>
+        entry.plan.path===lead.path && entry.plan.query===lead.selector);
+      const missing=constructed.filter(candidate=>!scheduled.some(entry=>
+        candidate.path===entry.plan.path && candidate.selector===entry.plan.query &&
+        candidate.hypothesis===entry.plan.hypothesis &&
+        JSON.stringify(candidate.sequence)===JSON.stringify(entry.plan.sequence)));
+      const inventoryEntry=analysisProgressStore.candidates.find(x=>x.id===lead.id);
+      const highRiskPending=!!inventoryEntry?.selectionReasons.some(x=>
+        x.startsWith("financial_entrypoint")||x.startsWith("shared_state_coupling"));
+      // A proven unsupported nonfinancial function is terminal; a financial
+      // lead without a constructible invariant remains actionable and pending.
+      const unresolvedAssessment=(detail?.unresolvedReasons||[]).filter(reason=>
+        highRiskPending||!reason.startsWith("UNKNOWN_ASSERTION(no_supported_property)"));
+      const propertyObligations=new Map<string,{id:string;experimentIds:string[];sourceWitnesses:string[]}>();
+      for(const entry of scheduled){
+        const candidate=constructed.find(candidate=>candidate.path===entry.plan.path&&
+          candidate.selector===entry.plan.query&&candidate.hypothesis===entry.plan.hypothesis&&
+          JSON.stringify(candidate.sequence)===JSON.stringify(entry.plan.sequence));
+        const witnesses=candidate?.witnesses.map(w=>
+          [w.path,w.sourceSha256,w.start,w.end,w.symbol].join(':'))||[];
+        if(!witnesses.length||!witnesses.some(x=>x.includes(lead.sourceSha256))||
+          witnesses.some(x=>!/\b[a-f0-9]{64}\b/.test(x)))continue;
+        const property=candidate?.securityProperty||entry.plan.hypothesis;
+        const id=candidate?.hypothesisId||createHash('sha256').update(JSON.stringify([
+          lead.id,property,witnesses])).digest('hex');
+        const prior=propertyObligations.get(id)||{id,experimentIds:[],sourceWitnesses:[]};
+        prior.experimentIds.push(entry.id);
+        prior.sourceWitnesses.push(...witnesses);
+        propertyObligations.set(id,prior);
+      }
+      analysisProgressStore.recordAssessment(
+        lead.id,
+        detail?.decision.matchedHypotheses.map(x=>x.id)||[],
+        [...unresolvedAssessment,
+          ...(!detail?['analysis_result_missing']:[]),
+          ...(detail?.constructionFeasibility.skippedReason==='missing_declarations'
+            ?['source_abi_declarations_missing']:[]),
+          ...missing.map(x=>'constructed_but_not_scheduled:'+x.id)],
+        scheduled.map(x=>x.id),
+        detail?.closedLoop.steps.map(step=>({adapter:step.adapter,status:step.status,
+          reason:step.reason,...(step.detail?{detail:step.detail}:{})}))||[],
+        [...propertyObligations.values()].map(obligation=>({...obligation,
+          experimentIds:[...new Set(obligation.experimentIds)],
+          sourceWitnesses:[...new Set(obligation.sourceWitnesses)]})),
+      );
+      analysisProgressStore.markTerminalAssessment(lead.id,
+        lead.state.kind==="assessed" ? lead.state.reason : undefined);
+    }
+    analysisProgressStore.processedBatches++;
+    analysisInventoryMeta.queuedRemaining=analysisProgressStore.remaining;
+    await analysisProgressStore.save();
+    // Update the human-readable inventory artifact after every batch. The
+    // initial snapshot alone would misleadingly report zero processed forever.
+    const inventorySnapshot={
+      totalCandidates:analysisProgressStore.records.size,
+      admittedCount:analysisProgressStore.assessed,
+      queuedCount:analysisProgressStore.remaining,
+      blockedCount:analysisInventoryMeta.blockedCount,
+      processedBatches:analysisProgressStore.processedBatches,
+      candidates:analysisProgressStore.candidates.map(({sourceExcerpt:_excerpt,...candidate})=>({
+        ...candidate,lifecycle:analysisProgressStore!.records.get(candidate.id)?.lifecycle,
+      })),
+    };
+    const inventoryDestination=logFile+".analysis-candidates.json";
+    const inventoryTemporary=inventoryDestination+"."+process.pid+".tmp";
+    await writeFile(inventoryTemporary,JSON.stringify(inventorySnapshot,null,2),{mode:0o600});
+    await rename(inventoryTemporary,inventoryDestination);
+    await appendFile(logFile,"[ANALYSIS_BATCH_COMPLETE] "+JSON.stringify({
+      batch:analysisProgressStore.processedBatches,
+      resolved:analysisProgressStore.assessed,
+      inventoryTotal:analysisProgressStore.records.size,
+      queuedRemaining:analysisProgressStore.remaining,
+    })+"\n");
+    if(adapter==="deterministic" && analysisProgressStore.remaining>0){
+      const admitted=await admitNextAnalysisBatch();
+      if(admitted===0)throw new Error("ANALYSIS_INVENTORY_STALLED: queued candidates could not be admitted");
+      return;
+    }
+    // A completed analytical inventory does not mean construction has been
+    // exhausted. Give every pending property a source-only full-graph repair
+    // attempt, without repeating an identical failed strategy across resumes.
+    await repairOutstandingLeadExperiments("initial");
+    if(adapter==="deterministic")stageLock.assertAnalysisInventoryExhausted();
+    limits.onCandidateCoverage?.(analysisProgressStore.counts);
+    await appendFile(logFile,"[ANALYSIS_PROPERTY_PENDING] "+JSON.stringify(analysisProgressStore.counts)+"\n");
+    const effectiveStatus=status==="complete"&&adapter!=="deterministic"&&(analysisProgressStore.remaining>0||stageLock.analysisProgress.pendingIds.length>0)?"partial":status;
+    const effectiveReason=effectiveStatus==="partial"?(reason||"bounded_model_analysis_batch"):reason;
+    if(effectiveStatus==="complete"&&stageLock.analysisProgress.pendingIds.length===0){
+      try{stageLock.completeAnalysisBatch();}catch{}
+    }
+    const cert=stageLock.analysisClosureCertificate(effectiveStatus,effectiveReason);
+    stageLock.completeAnalysis(effectiveStatus,effectiveReason);
     limits.onAnalysisCertificate?.(cert);
     analyzeModelPending=false;analyzeTurnsRemaining=0;
-    await appendFile(logFile,'['+(status==='complete'?'ANALYSIS_COMPLETE':'ANALYSIS_INCOMPLETE')+'] '+
-      JSON.stringify({...cert,candidates:stageLock.candidateCount,modelAdded:analyzeApprovedIds.size})+'\n');
-    await appendFile(logFile,'[STAGE_UNLOCK] ANALYZE -> EXPERIMENT\n');
+    analysisInventoryMeta.queuedRemaining=analysisProgressStore.remaining;
+    await appendFile(logFile,"[ANALYSIS_COMPLETE] "+JSON.stringify({
+      ...cert,batchCoverage:effectiveStatus==="complete"?"complete":"partial",
+      inventoryCoverage:analysisProgressStore.remaining===0?"complete":"partial",
+      inventoryTotal:analysisProgressStore.records.size,
+      admittedCount:analysisProgressStore.assessed,
+      queuedRemaining:analysisProgressStore.remaining,blockedCount:analysisInventoryMeta.blockedCount,
+      candidates:stageLock.candidateCount,modelAdded:analyzeApprovedIds.size,
+      processedBatches:analysisProgressStore.processedBatches,
+    })+"\n");
+    await appendFile(logFile,"[STAGE_UNLOCK] ANALYZE -> EXPERIMENT\n");
   };
   const hypotheses:Array<{turn:number;path:string;statement:string}>=[];
   const renew=async(turn:number)=>{
@@ -426,6 +1073,14 @@ export async function runLocalAudit(
   let messageBudget=0;
   let pageSize=Math.max(128,Math.min(2000,messageBudget-JSON.stringify(messages).length-800));
   try {
+    if(adapter==='deterministic'){
+      const caps=detectAvailableAdapters();
+      await appendFile(logFile,'[DETERMINISTIC_HOST_CAPABILITIES] '+JSON.stringify({
+        available:caps.filter(c=>c.availableOnHost).map(c=>c.name),
+        unavailable:caps.filter(c=>!c.availableOnHost).map(c=>c.name),
+        adapters:caps,
+      })+'\n');
+    }
     const budget=allocateAuditContext(messages,structured?actionSchema:availableTools,settings.numCtx,generationBudget,workflow?3000:0);
     generationBudget=budget.generationBudget;contextBudget=budget.contextBudget;messageBudget=budget.messageBudget;
     pageSize=Math.max(128,Math.min(2000,messageBudget-(workflow?3000:0)-JSON.stringify(messages).length-800));
@@ -499,20 +1154,162 @@ export async function runLocalAudit(
       sourceRepositoryCommits.set(dir,revision);
       return revision;
     };
-    const groundedControllerOptions=async(path:string,source:string,menu:SolidityProbeDeclaration[])=>{
+    const dependencySnapshotsByRepository=new Map<string,Promise<SourceSnapshot[]>>();
+    const lockedSolidityDependencySnapshots=(repositoryRoot:string,
+      sourceEntries:ReadonlyMap<string,string>):Promise<SourceSnapshot[]>=>{
+      const cached=dependencySnapshotsByRepository.get(repositoryRoot);
+      if(cached)return cached;
+      const loading=(async()=>{
+        const imports=new Set<string>();
+        for(const content of sourceEntries.values()){
+          try{
+            const ast=parseSolidity(content);
+            for(const node of ast.children||[])
+              if(node.type==='ImportDirective'&&typeof node.path==='string'&&
+                !node.path.startsWith('.')&&node.path.endsWith('.sol'))imports.add(node.path);
+          }catch{/* The acquired source's parse failure is handled by its normal audit path. */}
+        }
+        const moduleDirectory=dirname(fileURLToPath(import.meta.url));
+        const materializerCandidates=[
+          resolve(moduleDirectory,'../../..','scripts/source_dependencies.py'),
+          resolve(moduleDirectory,'../../../..','scripts/source_dependencies.py'),
+        ];
+        let materializer:string|undefined;
+        for(const candidate of materializerCandidates){
+          try{if((await stat(candidate)).isFile()){materializer=candidate;break;}}catch{}
+        }
+        if(!materializer){
+          await appendFile(logFile,'[LOCKED_SOLIDITY_DEPENDENCY_UNAVAILABLE] '+JSON.stringify({
+            reason:'LOTUS lockfile dependency materializer is not installed beside the controller'})+'\n');
+          return [];
+        }
+        const snapshots=new Map<string,SourceSnapshot>();
+        const pending=[...imports];
+        const visited=new Set<string>();
+        while(pending.length){
+          const batch=pending.splice(0,128).filter(specifier=>!visited.has(specifier));
+          if(!batch.length)continue;
+          for(const specifier of batch)visited.add(specifier);
+          try{
+            // The repository helper validates lockfile integrity and registry
+            // redirects, extracts only requested locked packages, and never
+            // runs package lifecycle scripts. This occurs only after complete
+            // target-source reading has unlocked experiment planning.
+            const python="import importlib.util,json,sys;from pathlib import Path;"+
+              "s=importlib.util.spec_from_file_location('lotus_source_dependencies',sys.argv[1]);"+
+              "m=importlib.util.module_from_spec(s);s.loader.exec_module(m);"+
+              "m.prepare_dependencies(Path(sys.argv[2]),json.loads(sys.argv[3]))";
+            execFileSync('python3',['-c',python,materializer,repositoryRoot,JSON.stringify(batch)],
+              {encoding:'utf8',timeout:45000,stdio:['ignore','pipe','pipe']});
+          }catch(error){
+            await appendFile(logFile,'[LOCKED_SOLIDITY_DEPENDENCY_UNAVAILABLE] '+JSON.stringify({
+              repository:relative(root,repositoryRoot),imports:batch,
+              reason:String((error as Error)?.message||error).slice(0,500)})+'\n');
+            continue;
+          }
+          let modulesRoot:string;
+          try{modulesRoot=await realpath(resolve(repositoryRoot,'node_modules'));}
+          catch{continue;}
+          for(const specifier of batch){
+            if(specifier.split('/').some(part=>!part||part==='.'||part==='..'||part.includes('\\')))continue;
+            const physical=resolve(modulesRoot,...specifier.split('/'));
+            try{
+              const actual=await realpath(physical);
+              if(actual!==modulesRoot&&!actual.startsWith(modulesRoot+sep))continue;
+              const info=await stat(actual);
+              if(!info.isFile())continue;
+              const content=await readFile(actual,'utf8');
+              snapshots.set(specifier,{path:specifier,content,
+                sha256:createHash('sha256').update(content).digest('hex')});
+              try{
+                const ast=parseSolidity(content);
+                for(const node of ast.children||[]){
+                  if(node.type!=='ImportDirective'||typeof node.path!=='string'||!node.path.endsWith('.sol'))continue;
+                  const dependencyPath=node.path.startsWith('.')
+                    ?posix.normalize(posix.join(posix.dirname(specifier),node.path)):node.path;
+                  if(!dependencyPath.startsWith('/')&&
+                    !dependencyPath.split('/').some(part=>!part||part==='.'||part==='..')&&
+                    !visited.has(dependencyPath))pending.push(dependencyPath);
+                }
+              }catch{/* A malformed dependency cannot be used as source evidence. */}
+            }catch{/* Unavailable imports remain explicit planner blockers. */}
+          }
+        }
+        return [...snapshots.values()];
+      })();
+      dependencySnapshotsByRepository.set(repositoryRoot,loading);
+      return loading;
+    };
+    const groundedControllerOptions=async(path:string,source:string,menu:SolidityProbeDeclaration[],options?:{skipFinancialInvariants?:boolean})=>{
       const sourceEntries=new Map(accessibleSoliditySources);
       sourceEntries.set(path,source);
       const repoPrefix=path.split('/')[0]+'/';
-      const snapshots:SourceSnapshot[]=[...sourceEntries.entries()]
+      const acquiredSnapshots:SourceSnapshot[]=[...sourceEntries.entries()]
         .filter(([candidate])=>candidate.startsWith(repoPrefix))
         .map(([candidate,content])=>({
           path:candidate,content,sha256:createHash('sha256').update(content).digest('hex')
         }));
+      const targetRoot=resolve(root,path.split('/')[0]);
+      let dependencySnapshots:SourceSnapshot[]=[];
+      try{
+        const realTargetRoot=await realpath(targetRoot);
+        if(realTargetRoot===root||!realTargetRoot.startsWith(root+sep))
+          throw new Error('Acquired repository root resolves outside the authorized workspace');
+        dependencySnapshots=await lockedSolidityDependencySnapshots(realTargetRoot,
+          new Map(acquiredSnapshots.map(snapshot=>[snapshot.path,snapshot.content])));
+      }catch(error){
+        await appendFile(logFile,'[LOCKED_SOLIDITY_DEPENDENCY_UNAVAILABLE] '+JSON.stringify({
+          repository:relative(root,targetRoot),reason:String((error as Error)?.message||error).slice(0,500)})+'\n');
+      }
+      // Package sources are dependency evidence only: planner entry points
+      // remain bound to the acquired bounty target path and indexed selector.
+      const snapshots=[...acquiredSnapshots,...dependencySnapshots];
       const revision=sourceRevision(path);
       if(!revision)await appendFile(logFile,'[CONTROLLER_SCENARIO_REVISION_UNAVAILABLE] '+
         JSON.stringify({path})+'\n');
       const pathLeads=(limits.staticLeads||[]).filter(l=>l.path===path);
-      return controllerGroundedSolidityOptions(path,source,menu,snapshots,revision,pathLeads);
+      const planningGraph=deterministicProgramGraph||buildProgramFactsGraph({sources:snapshots,
+        staticLeads:limits.staticLeads||[]},createHostFactsAdapters());
+      const grounded=controllerGroundedSolidityOptions(path,source,menu,snapshots,revision,
+        pathLeads,options,planningGraph);
+      const roleCandidate=privilegedSolidityCandidates.get(path);
+      if(roleCandidate){
+        const separator=roleCandidate.selector.lastIndexOf('.');
+        const contractName=roleCandidate.selector.slice(0,separator);
+        const target=menu.find(entry=>entry.operation==='send'&&
+          entry.selector.startsWith(contractName+'.')&&
+          entry.selector.slice(contractName.length+1).split('(')[0]===roleCandidate.method);
+        let outcome:{status:string;code?:string;detail?:string;experiments?:number}=
+          {status:revision&&target?'construction_failed':'missing_revision_or_abi'};
+        if(revision&&target){
+          const built=constructSolidityExperiments({
+            repositoryCommit:revision,targetPath:path,targetSelector:target.selector,
+            sources:snapshots,declarations:menu,skipLegacy:true,
+            skipFinancialInvariants:options?.skipFinancialInvariants,staticLeads:pathLeads,
+            hypotheses:evaluateAnalysisLead(planningGraph,{leadId:`${path}:${target.selector}`,
+              path,selector:target.selector,sourceEvidence:`${path}:${target.selector}`}).matchedHypotheses,
+          });
+          if(built.ok&&built.experiments.length){
+            const experiment=built.experiments[0];
+            const selectedIndex=grounded.findIndex(item=>item.selector===target.selector);
+            const sourceImpactPlan={selector:target.selector,probe:{
+              hypothesis:experiment.hypothesis,sequence:experiment.sequence,
+              guardedConsumer:''}};
+            // This controller-owned source property is authoritative for the
+            // detected setter. Replace a legacy getter-only plan for the same
+            // selector so ANALYZE and EXPERIMENT share the exact impact test.
+            if(selectedIndex>=0)grounded.splice(selectedIndex,1,sourceImpactPlan);
+            else grounded.push(sourceImpactPlan);
+            outcome={status:'planned',experiments:built.experiments.length};
+          }else outcome={status:built.ok?'no_constructed_experiments':built.code,
+            detail:built.ok?'':built.detail};
+        }
+        await appendFile(logFile,'[CONTROLLER_ROLE_EXPERIMENT] '+JSON.stringify({
+          path,selector:target?.selector||roleCandidate.selector,role:roleCandidate.role,
+          outcome,options:grounded.filter(item=>item.selector===target?.selector).length
+        })+'\n');
+      }
+      return grounded;
     };
     // Production controller: freeze the entire authorized source inventory
     // before the first paginated source read. Indexing can inspect bytes to
@@ -535,11 +1332,11 @@ export async function runLocalAudit(
       await appendFile(logFile,'[INDEX_COMPLETE] '+JSON.stringify({files:inventory.length})+'\n');
       await appendFile(logFile,'[STAGE_UNLOCK] INDEX -> READ\n');
     }
-    for(const path of [...new Set(limits.initialSourcePaths||[])].slice(0,200)){
+    for(const path of new Set(limits.initialSourcePaths||[])){
       if(!path.startsWith('source-')||!path.endsWith('.sol'))continue;
       try{
         const content=await readFile(await safePath(path),'utf8');
-        if(content.length<=256000)accessibleSoliditySources.set(path,content);
+        accessibleSoliditySources.set(path,content);
       }catch{}
     }
     // Trace project-owned ERC1155 call sites BEFORE considering inherited
@@ -769,6 +1566,14 @@ export async function runLocalAudit(
         controllerLoopProgressCount,
         stagedPlans.length,
         analyzeTurnsRemaining,
+        stageLock?.currentStage==='ANALYZE' ? analysisProgressFingerprint({
+          ...stageLock.analysisProgress,
+          inventoryResolved:stageLock.analysisInventoryProgress.resolved,
+          inventoryRemaining:stageLock.analysisInventoryProgress.remaining,
+          candidateAssessed:analysisProgressStore?.assessed ?? 0,
+          candidateRemaining:analysisProgressStore?.remaining ?? 0,
+          processedBatches:analysisProgressStore?.processedBatches ?? 0,
+        }) : '',
       ]);
       if(turn>0 && currentFingerprint===prevTurnFingerprint) {
         consecutiveNoProgressTurns++;
@@ -807,15 +1612,16 @@ export async function runLocalAudit(
             const full=await safePath(path),source=await readFile(full,'utf8');
             if(path.endsWith('.sol')){
               const menu=await solidityIndex.probeMenu(full,256);
+              deterministicDeclarationsCache.set(path,menu);
               const queuedSelectorsForPath=new Set<string>();
-              for(const {selector,probe} of await groundedControllerOptions(path,source,menu)){
+              for(const {selector,probe} of await groundedControllerOptions(path,source,menu,{skipFinancialInvariants:true})){
                 const plan={action:'plan_probe' as const,path,query:selector,
                   answer:'solidity_sequence',hypothesis:probe.hypothesis,sequence:probe.sequence};
                 const id=JSON.stringify([path,selector,plan.answer]);
                 solCandidateBuffer.push({id,plan});
                 queuedSelectorsForPath.add(selector);
               }
-              const isMockOrTest=/(?:^|\/)(?:mocks?|tests?|__tests__|fixtures)(?:\/|$)|Mock\.sol$/i.test(path);
+              const isMockOrTest=isTestOrMockContractPath(path);
               if(!isMockOrTest){
                 const unqueuedNonSetters=menu
                   .filter(entry=>entry.operation==='send' && !queuedSelectorsForPath.has(entry.selector))
@@ -826,7 +1632,7 @@ export async function runLocalAudit(
                   });
                 if(unqueuedNonSetters.length){
                   totalUnqueuedNonSetters+=unqueuedNonSetters.length;
-                  nonMockSolSummaries.push({path,unqueuedNonSetters:unqueuedNonSetters.slice(0,8)});
+                  nonMockSolSummaries.push({path,unqueuedNonSetters});
                 }
               }
             } else {
@@ -895,64 +1701,276 @@ export async function runLocalAudit(
         // the fully preserved source inventory and controller experiment queue.
         // Derive the real acquired repository SHA from its checked-out source,
         // not from a model guess or the LOTUS application commit.
-        const rankedUnqueued=[...nonMockSolSummaries].sort((a,b)=>{
-          const score=(item:typeof a)=>solLeads.filter(lead=>lead.path===item.path).length;
-          return score(b)-score(a);
-        });
-        for(const item of rankedUnqueued.slice(0,6)){
-          const selector=item.unqueuedNonSetters[0];
-          const content=accessibleSoliditySources.get(item.path);
-          if(!selector||!content)continue;
-          const full=await safePath(item.path);
-          let sourceCommit='';
-          try {sourceCommit=execFileSync('git',['-c','core.hooksPath=/dev/null','rev-parse','HEAD'],
-            {cwd:dirname(full),encoding:'utf8',timeout:5000}).trim();}
-          catch{}
-          if(!/^[a-f0-9]{40}$/.test(sourceCommit)){
-            await appendFile(logFile,'[ANALYSIS_LEAD_BLOCKED] '+JSON.stringify({
-              path:item.path,selector,reason:'acquired_repository_commit_unavailable'})+'\n');
-            continue;
-          }
-          const method=selector.split('.').pop()||'';
-          const match=new RegExp('\\bfunction\\s+'+method.replace(/[^A-Za-z0-9_]/g,'')+'\\s*\\(').exec(content);
-          if(!match)continue;
-          const start=Math.max(0,match.index-160),end=Math.min(content.length,match.index+1100);
-          const sourceSha256=createHash('sha256').update(content).digest('hex');
-          const id=createHash('sha256').update(JSON.stringify([sourceCommit,sourceSha256,item.path,selector])).digest('hex');
-          const sourceEvidence=item.path+':'+start+'-'+end+':'+sourceSha256;
-          stageLock.registerAnalysisLead({id,sourceCommit,sourceSha256,path:item.path,selector});
-          analysisPackets.set(id,{id,path:item.path,selector,sourceCommit,sourceSha256,
-            sourceEvidence,sourceExcerpt:content.slice(start,end),excerptStart:start,truncated:end<content.length});
-          await appendFile(logFile,'[ANALYSIS_LEAD_SELECTED] '+JSON.stringify({
-            id,path:item.path,selector,sourceCommit,sourceSha256,sourceEvidence,
-            priority:solLeads.filter(lead=>lead.path===item.path).length})+'\n');
+        // Build the complete deterministic function-level candidate inventory across
+        // ALL unqueued non-setters, persist it alongside the log, and admit a scored,
+        // bounded batch while keeping remaining candidates queued for later passes.
+        // Build the host-enriched ProgramFactsGraph ONCE per investigation and reuse
+        // it across both candidate prioritization and every deterministic ANALYZE turn.
+        deterministicSourceSnapshots=[...accessibleSoliditySources.entries()].map(([p,content])=>({
+          path:p,
+          sha256:createHash('sha256').update(content).digest('hex'),
+          content,
+        }));
+        if(!deterministicProgramGraph && deterministicSourceSnapshots.length>0){
+          deterministicProgramGraph=buildProgramFactsGraph(
+            {sources:deterministicSourceSnapshots,staticLeads:limits.staticLeads||[]},
+            createHostFactsAdapters(),
+          );
+          hypothesisCache.clear();
+          generatedHypothesesCache=null;
+          await appendFile(logFile,'[DETERMINISTIC_FACTS_GRAPH_BUILT] '+JSON.stringify({
+            files:deterministicProgramGraph.byFile.size,
+            symbols:deterministicProgramGraph.symbols.length,
+            facts:deterministicProgramGraph.facts.length,
+            edges:deterministicProgramGraph.edges.length,
+            adapters:deterministicProgramGraph.adaptersUsed,
+          })+'\n');
         }
-        // Four Qwen turns were insufficient to correct even one rejected
-        // sequence. Preserve a configurable bounded window without treating
-        // an invalid schema attempt as a successful experiment.
+        // Include non-setter selectors that have a multi-function relational hypothesis
+        // whose conservation/accounting invariant is not yet covered by stagedPlans
+        // (for instance when pre-ANALYZE only queued a legacy authorization check).
+        const selectorsByPath=new Map<string,Set<string>>();
+        for(const item of nonMockSolSummaries){
+          selectorsByPath.set(item.path,new Set(item.unqueuedNonSetters));
+        }
+        if(deterministicProgramGraph){
+          const relHyps=generateRelationalHypotheses(deterministicProgramGraph);
+          for(const rel of relHyps){
+            const targetPath=rel.file;
+            if(!targetPath || !targetPath.endsWith('.sol'))continue;
+            const isMockOrTest=isTestOrMockContractPath(targetPath);
+            if(isMockOrTest)continue;
+            const menu=deterministicDeclarationsCache.get(targetPath)||[];
+            for(const fnSel of rel.entrypoints){
+              const isSend=menu.some(e=>e.selector===fnSel && e.operation==='send');
+              if(!isSend)continue;
+              const alreadyCoversConservation=stagedPlans.some(entry=>
+                entry.plan.path===targetPath && entry.plan.query===fnSel &&
+                /conservation|accounting|must equal/i.test(entry.plan.hypothesis));
+              if(alreadyCoversConservation)continue;
+              const set=selectorsByPath.get(targetPath)||new Set<string>();
+              set.add(fnSel);
+              selectorsByPath.set(targetPath,set);
+            }
+          }
+        }
+        // The original inventory is independent of whether a lead already
+        // has a staged executable test. Enrich rather than subtract from it.
+        const completeSelectorsByPath=reconcileStagedLeadSelectors(
+          selectorsByPath,stagedPlans,deterministicDeclarationsCache);
+        const commitByDir=new Map<string,string>();
+        const candidateSourceItems:Array<{path:string;sourceCommit:string;sourceContent:string;unqueuedSelectors:string[]}>=[];
+        for(const [itemPath,selSet] of completeSelectorsByPath.entries()){
+          const content=accessibleSoliditySources.get(itemPath);
+          const unqueuedSelectors=[...selSet];
+          if(!content||!unqueuedSelectors.length)continue;
+          const full=await safePath(itemPath);
+          const dirKey=dirname(full);
+          let sourceCommit=commitByDir.get(dirKey)??'';
+          if(!commitByDir.has(dirKey)){
+            try {sourceCommit=execFileSync('git',['-c','core.hooksPath=/dev/null','rev-parse','HEAD'],
+              {cwd:dirKey,encoding:'utf8',timeout:5000}).trim();}
+            catch{sourceCommit='';}
+            commitByDir.set(dirKey,sourceCommit);
+          }
+          candidateSourceItems.push({
+            path:itemPath,
+            sourceCommit,
+            sourceContent:content,
+            unqueuedSelectors,
+          });
+        }
+        const candidateQueueStartedAt=Date.now();
+        await appendFile(logFile,'[ANALYSIS_CANDIDATE_QUEUE_STARTED] '+JSON.stringify({
+          sourceItems:candidateSourceItems.length,
+          sourceSelectors:candidateSourceItems.reduce((sum,item)=>sum+item.unqueuedSelectors.length,0),
+          graphEdges:deterministicProgramGraph?.edges.length||0,
+        })+'\n');
+        const candidateQueue=buildAnalysisCandidateQueue({
+          items:candidateSourceItems,
+          staticLeads:solLeads,
+          graph:deterministicProgramGraph||undefined,
+          maxAdmitted:analysisBatchSize,
+          maxPerFile:analysisPerFileCap,
+          onProgress:progress=>appendFileSync(logFile,
+            '[ANALYSIS_CANDIDATE_QUEUE_PROGRESS] '+JSON.stringify(progress)+'\n'),
+        });
+        await appendFile(logFile,'[ANALYSIS_CANDIDATE_QUEUE_COMPLETE] '+JSON.stringify({
+          total:candidateQueue.inventory.length,blocked:candidateQueue.blocked.length,
+          admitted:candidateQueue.admitted.length,queued:candidateQueue.queued.length,
+          elapsedMs:Date.now()-candidateQueueStartedAt,
+        })+'\n');
+        // Diagnose actual source-family applicability over the ORIGINAL
+        // immutable lead inventory, not over whichever 78 names happen to
+        // look easy. These are only CONSTRUCTED hypotheses, not EVM results.
+        // Empty/failed construction is recorded without fabricating a hit.
+        const propertyFamilies=new Map<string,Set<string>>();
+        const constructedLeadIds=new Set<string>();
+        const propertyConstructionFailures:Record<string,number>={};
+        const propertyConstructionStartedAt=Date.now();
+        let propertyConstructionCompleted=0;
+        await appendFile(logFile,"[ANALYSIS_SOURCE_PROPERTY_PASS_STARTED] "+JSON.stringify({
+          total:candidateQueue.inventory.length,
+          sourceFiles:deterministicSourceSnapshots.length,
+        })+"\n");
+        for(const lead of candidateQueue.inventory){
+          const menu=deterministicDeclarationsCache.get(lead.path)||[];
+          try{
+            const built=constructSolidityExperiments({
+              repositoryCommit:lead.sourceCommit,
+              targetPath:lead.path,targetSelector:lead.selector,
+              sources:deterministicSourceSnapshots,declarations:menu,
+              skipLegacy:true,
+              hypotheses:hypothesesForLead(lead.path,lead.selector,lead.sourceEvidence),
+            });
+            const sourceExperiments=built.ok?built.experiments:
+              built.partialExperiments||[];
+            if(!built.ok){
+              const key=String(built.code||built.unresolvedCategory||"unknown");
+              propertyConstructionFailures[key]=(propertyConstructionFailures[key]||0)+1;
+            }
+            if(!sourceExperiments.length)continue;
+            constructedLeadIds.add(lead.id);
+            for(const exp of sourceExperiments){
+              const name=exp.securityProperty.replace(/[:].*$/,"")
+                .replace(/\b[A-Za-z_]\w*\.[A-Za-z_]\w*(?:\([^)]*\))?.*$/,"")
+                .trim()||"other_source_witnessed_property";
+              const members=propertyFamilies.get(name)||new Set<string>();
+              members.add(lead.id);propertyFamilies.set(name,members);
+            }
+          }catch(error){
+            const key="source_construction_exception";
+            propertyConstructionFailures[key]=(propertyConstructionFailures[key]||0)+1;
+            await appendFile(logFile,"[SOURCE_PROPERTY_FAMILY_ERROR] "+
+              JSON.stringify({leadId:lead.id,selector:lead.selector,
+                sourceSha256:lead.sourceSha256,error:String(error).slice(0,240)})+"\n");
+          }finally{
+            // Count every attempted lead, including ordinary unresolved
+            // constructions. Previously the `!built.ok` continue skipped the
+            // counter, leaving progress frozen while the pass kept working.
+            propertyConstructionCompleted++;
+            if(propertyConstructionCompleted===1 ||
+               propertyConstructionCompleted%4===0 ||
+               propertyConstructionCompleted===candidateQueue.inventory.length){
+              await appendFile(logFile,"[ANALYSIS_SOURCE_PROPERTY_PROGRESS] "+JSON.stringify({
+                completed:propertyConstructionCompleted,
+                total:candidateQueue.inventory.length,
+                sourceConstructed:constructedLeadIds.size,
+                unresolvedConstruction:propertyConstructionFailures,
+                elapsedMs:Date.now()-propertyConstructionStartedAt,
+                currentLeadId:lead.id,
+                currentSelector:lead.selector,
+              })+"\n");
+            }
+          }
+        }
+        const familyCoverage={
+          totalOriginalLeads:candidateQueue.inventory.length,
+          sourceConstructedLeads:constructedLeadIds.size,
+          unresolvedConstruction:candidateQueue.inventory.length-constructedLeadIds.size,
+          families:Object.fromEntries([...propertyFamilies].sort(([a],[b])=>a.localeCompare(b))
+            .map(([name,ids])=>[name,{count:ids.size,leadIds:[...ids].sort()}])),
+          failures:propertyConstructionFailures,
+          sourceBoundExperimentVerified:0,
+          note:"Static family construction only; no experiment or source-unavailability evidence is inferred",
+        };
+        await writeFile(logFile+".property-family-coverage.json",
+          JSON.stringify(familyCoverage,null,2),{mode:0o600});
+        await appendFile(logFile,"[SOURCE_PROPERTY_FAMILY_COVERAGE] "+
+          JSON.stringify({originalLeads:familyCoverage.totalOriginalLeads,
+            sourceConstructedLeads:familyCoverage.sourceConstructedLeads,
+            families:Object.fromEntries([...propertyFamilies].map(([name,ids])=>[name,ids.size])),
+            failures:propertyConstructionFailures})+"\n");
+        analysisInventoryMeta={
+          inventoryTotal:candidateQueue.inventory.length,
+          admittedCount:0,
+          queuedRemaining:candidateQueue.inventory.length,
+          blockedCount:candidateQueue.blocked.length,
+        };
+        // The source fingerprint and path are stable across self-hosted runner
+        // workspaces. The checkpoint stays on the laptop outside git-clean.
+        const inventoryFingerprint=createHash("sha256").update(JSON.stringify(
+          candidateQueue.inventory.map(c=>[c.id,c.sourceCommit,c.sourceSha256]).sort()
+        )).digest("hex");
+        const progressRoot=process.env.LOTUS_ANALYSIS_CHECKPOINT_ROOT||
+          join(homedir(),".lotus-clone-analysis");
+        const progressFile=join(progressRoot,inventoryFingerprint+".json");
+        // Checkpoint assessment validity depends on the code that interprets
+        // source, builds ABI/fixtures/properties, selects repairs and verifies
+        // evidence. The acquired Solidity source SHA alone cannot detect a
+        // changed controller implementation. Hash exact installed source
+        // bytes so future repairs trigger analysis of still-unresolved leads.
+        const enginePaths=[
+          "packages/security-solver/src/local-ollama-runner.ts",
+          "packages/security-solver/src/controller-solidity-experiment-planner.ts",
+          "packages/security-solver/src/controller-stage-lock.ts",
+          "packages/security-solver/src/deterministic/analysis-progress-store.ts",
+          "packages/security-solver/src/deterministic/fixture-dependency-planner.ts",
+          "packages/security-solver/src/deterministic/typed-repair-routes.ts",
+          "packages/security-solver/src/deterministic/hypothesis-engine.ts",
+          "packages/security-solver/src/deterministic/repair-attempt-identity.ts",
+          "packages/security-solver/src/deterministic/source-unavailability-verifier.ts",
+          "packages/security-solver/src/solidity-source-index.ts",
+          "packages/security-solver/src/solidity-sequence.ts",
+          "packages/security-solver/src/source-reproduction.ts",
+          "scripts/solidity_security_evidence.py",
+          "scripts/reproduction-runtime/solidity-sequence.cjs",
+        ];
+        // 'root' is the audited SOURCE workspace, which in tests and
+        // production acquisitions may be a temporary directory containing
+        // only target code. Resolve engine inputs relative to this module,
+        // never against the audited target's cwd.
+        const engineRoot=resolve(dirname(fileURLToPath(import.meta.url)),"../../..");
+        const engineDigest=createHash("sha256");
+        for(const enginePath of enginePaths){
+          const content=await readFile(join(engineRoot,enginePath));
+          engineDigest.update(enginePath).update("\u0000").update(content).update("\u0000");
+        }
+        const analysisEngineRevision=engineDigest.digest("hex");
+        analysisProgressStore=await AnalysisProgressStore.open(
+          progressFile,candidateQueue.inventory,analysisEngineRevision);
+        await appendFile(logFile,"[ANALYSIS_ENGINE_REVISION] "+
+          JSON.stringify({revision:analysisEngineRevision,files:enginePaths.length})+"\n");
+        stageLock.registerAnalysisInventory(candidateQueue.inventory.map(c=>c.id));
+        for(const record of analysisProgressStore.records.values()){
+          if(record.lifecycle!=="queued")stageLock.restoreResolvedAnalysisCandidate(record.id);
+        }
+        const envMaxLeads=Number(process.env.LOCAL_ANALYZE_MAX_LEADS??18);
+        analysisBatchSize=Number.isSafeInteger(envMaxLeads)&&envMaxLeads>=1?Math.min(envMaxLeads,64):(adapter==="deterministic"?18:6);
+        const envMaxPerFile=Number(process.env.LOCAL_ANALYZE_MAX_PER_FILE??4);
+        analysisPerFileCap=Number.isSafeInteger(envMaxPerFile)&&envMaxPerFile>=1?Math.min(envMaxPerFile,16):4;
         const envAnalyzeTurns=Number(process.env.LOCAL_ANALYZE_MODEL_TURNS??24);
-        const maxAnalyzeTurns=Number.isSafeInteger(envAnalyzeTurns)&&envAnalyzeTurns>=0?Math.min(envAnalyzeTurns,200):24;
-        const enableAnalyzeModel=structured && !!workflow &&
-          process.env.LOCAL_MODEL_SOLIDITY_ANALYZE!=='false' && maxAnalyzeTurns>0 &&
-          (process.env.LOCAL_MODEL_SOLIDITY_ANALYZE==='true' || solLeads.length>0 ||
-           (nonMockSolSummaries.length>=2 && totalUnqueuedNonSetters>=2));
-        if(enableAnalyzeModel){
-          analyzeModelPending=true;
-          analyzeTurnsRemaining=maxAnalyzeTurns;
-          await appendFile(logFile,'[ANALYSIS_MODEL_WINDOW_STARTED] '+JSON.stringify({
-            maxAnalyzeTurns,solLeads:solLeads.length,nonMockSolFiles:nonMockSolSummaries.length,
-            totalUnqueuedNonSetters,selectedModelLeads:stageLock.analysisProgress.selected})+'\n');
-          // Historical stage overview is advisory/evictable. The authoritative
-          // current lead and source excerpt are delivered anew with every call.
-          messages.push({role:'user',content:'ANALYZE STAGE: You have '+maxAnalyzeTurns+
-            ' bounded model turns. Assess or defer the controller-selected pending lead, '+
-            'using its immutable leadId, exact selector, verified source and a specific reason. '+
-            'Propose discover_experiment only with a source-grounded invariant and a valid '+
-            'solidity_sequence. Do not finalize while any selected lead is pending. '+
-            'The next pending lead and its bounded evidence appear in the current controller task. /no_think'});
-        } else {
-          await closeAnalysis(stageLock.analysisProgress.pendingIds.length?'partial':'complete',
-            stageLock.analysisProgress.pendingIds.length?'model_analysis_disabled':'');
+        analysisTurnBudget=Number.isSafeInteger(envAnalyzeTurns)&&envAnalyzeTurns>=1?Math.min(envAnalyzeTurns,200):24;
+        for(const blocked of candidateQueue.blocked){
+          await appendFile(logFile,"[ANALYSIS_LEAD_BLOCKED] "+JSON.stringify(blocked)+"\n");
+        }
+        try{
+          await writeFile(logFile+".analysis-candidates.json",JSON.stringify({
+            totalCandidates:candidateQueue.inventory.length,
+            admittedCount:analysisProgressStore.assessed,
+            queuedCount:analysisProgressStore.remaining,
+            blockedCount:candidateQueue.blocked.length,
+            candidates:candidateQueue.inventory.map(({sourceExcerpt:_ex,...rest})=>rest),
+          },null,2),{mode:0o600});
+        }catch{}
+        await appendFile(logFile,"[ANALYSIS_CANDIDATE_INVENTORY] "+JSON.stringify({
+          totalCandidates:candidateQueue.inventory.length,
+          queuedCount:analysisProgressStore.remaining,
+          resumedProcessed:analysisProgressStore.assessed,
+          blockedCount:candidateQueue.blocked.length,
+          maxAdmittedLeads:analysisBatchSize,
+          maxPerFileLeads:analysisPerFileCap,
+          progressFile,
+        })+"\n");
+        await admitNextAnalysisBatch();
+        if(!analysisProgressStore?.remaining&&stageLock?.analysisProgress.pendingIds.length===0){
+          await closeAnalysis("complete");
+        } else if(analyzeModelPending){
+          await appendFile(logFile,"[ANALYSIS_MODEL_WINDOW_STARTED] "+JSON.stringify({
+            maxAnalyzeTurns:analyzeTurnsRemaining,
+            selectedModelLeads:stageLock.analysisProgress.selected,
+            totalInventory:analysisProgressStore?.records.size,
+          })+"\n");
         }
         constraints=workflow?await workflow.constraints():constraints;
       }
@@ -974,7 +1992,83 @@ export async function runLocalAudit(
       if(stageLock?.currentStage==='EXPERIMENT' &&
         stageLock.completedCount===stageLock.candidateCount &&
         !workflow?.snapshot().pending){
-        stageLock.completeExperiments();
+        if(!analysisProgressStore)throw new Error("EXPERIMENT_CANDIDATE_STORE_MISSING");
+        const certificate=analysisProgressStore.experimentCertificate;
+        const inconclusive=stageLock.outcomeCounts;
+        if(certificate.unresolvedIds.length || inconclusive.observation_only ||
+          inconclusive.incomplete || inconclusive.unsupported || inconclusive.rejected){
+          // A finished selected queue is not a completed investigation. Attempt
+          // a distinct source-grounded repair pass before suspending. A repair
+          // must introduce a genuinely new queued experiment; zero progress
+          // retains the same strict failure and checkpoint semantics.
+          if(certificate.unresolvedIds.length){
+            const added=await repairOutstandingLeadExperiments("post-experiment");
+            if(added>0){
+              await appendFile(logFile,'[EXPERIMENT_REPAIR_REQUEUED] '+
+                JSON.stringify({added,unresolved:certificate.unresolvedIds.length})+'\n');
+              continue;
+            }
+          }
+          // Exhaustion of additional property families is not automatically
+          // evidence of missing source. Only the independent acquired-code
+          // verifier may issue a terminal unavailability disposition.
+          await certifyUnavailableInterfaces();
+          const hasPendingInventory=[...analysisProgressStore.records.values()].some(r=>
+            ["queued","admitted","analyzing"].includes(r.lifecycle));
+          if(adapter==="deterministic"||!hasPendingInventory){
+            analysisProgressStore.markExplicitlyUnresolved();
+          }
+          await analysisProgressStore.save();
+          const disposition=analysisProgressStore.experimentCertificate;
+          const unresolvedHaveReasons=disposition.unresolvedIds.every(id=>
+            (disposition.pendingReasons[id]||[]).length>0);
+          const allUnresolvedExplicitlyDispositioned=
+            disposition.explicitlyUnresolvedIds.length===disposition.unresolvedIds.length;
+          if(allUnresolvedExplicitlyDispositioned&&unresolvedHaveReasons&&
+            !inconclusive.observation_only&&!inconclusive.incomplete&&
+            !inconclusive.unsupported&&!inconclusive.rejected){
+            stageLock.completeExperiments(disposition);
+            await appendFile(logFile,'[EXPERIMENT_DISPOSITIONS_COMPLETE] '+
+              JSON.stringify({experimentVerified:disposition.conclusive,
+                sourceUnavailable:disposition.sourceUnavailable,
+                explicitlyUnresolved:disposition.unresolvedIds.length,
+                pendingReasons:disposition.pendingReasons,
+                total:disposition.total})+'\n');
+            await appendFile(logFile,'[STAGE_UNLOCK] EXPERIMENT -> REVIEW\n');
+            continue;
+          }
+          await analysisProgressStore.save();
+          await appendFile(logFile,'[EXPERIMENT_GATE_BLOCKED] '+JSON.stringify({
+            required:disposition.total,conclusive:disposition.conclusive,
+            sourceUnavailable:disposition.sourceUnavailable,
+            unresolved:disposition.unresolvedIds.length,
+            pendingLeadIds:disposition.unresolvedIds,
+            reasons:disposition.pendingReasons,
+            outcomes:inconclusive,
+            manifestDigest:certificate.manifestDigest,
+            evidenceDigest:certificate.evidenceDigest,
+            checkpoint:analysisProgressStore.path,
+          })+'\n');
+          const unresolvedSummary=JSON.stringify(disposition.unresolvedIds.map(id=>({
+            id,reasons:disposition.pendingReasons[id]||[]}))).slice(0,1400);
+          if(adapter==="deterministic"){
+            throw new Error('EXPERIMENT_INCOMPLETE_SUSPENDED: '+
+              disposition.conclusive+' experimentally verified, '+
+              disposition.sourceUnavailable+' source-unavailable, '+
+              disposition.unresolvedIds.length+' explicitly unresolved; pending='+unresolvedSummary+
+              '; checkpoint '+analysisProgressStore.path);
+          }
+          limits.onCandidateCoverage?.(analysisProgressStore.counts);
+          stageLock.completeExperiments();
+          limits.onExperimentLedger?.({selected:stageLock.candidateCount,
+            resolved:stageLock.completedCount,outcomes:stageLock.outcomeCounts});
+          await appendFile(logFile,'[EXPERIMENT_COMPLETE] '+
+            JSON.stringify({resolved:stageLock.completedCount,outcomes:stageLock.outcomeCounts,
+              unresolvedInventory:disposition.unresolvedIds.length})+"\n");
+          await appendFile(logFile,'[STAGE_UNLOCK] EXPERIMENT -> REVIEW\n');
+          continue;
+        }
+        stageLock.completeExperiments(adapter==="deterministic"?certificate:undefined);
         limits.onExperimentLedger?.({selected:stageLock.candidateCount,
           resolved:stageLock.completedCount,outcomes:stageLock.outcomeCounts});
         await appendFile(logFile,'[EXPERIMENT_COMPLETE] '+
@@ -1014,8 +2108,20 @@ export async function runLocalAudit(
         stageLock.completeReviews();
         await appendFile(logFile,'[REVIEW_COMPLETE] '+JSON.stringify({eligible:0})+'\n');
         await appendFile(logFile,'[STAGE_UNLOCK] REVIEW -> REPORT\n');
+        const coverage=analysisProgressStore?.counts;
+        const unresolved=coverage?.unresolvedIds.length||0;
+        const explicit=coverage?.explicitlyUnresolvedIds.length||0;
+        const unavailable=coverage?.sourceUnavailable||0;
+        const blockerSummary=Object.entries(coverage?.unresolvedReasons||{})
+          .flatMap(([id,reasons])=>reasons.map(reason=>id+': '+reason))
+          .slice(0,4).join('; ');
         const disposition=JSON.stringify({findings:[],outcome:'no_testable_candidate',
-          reason:'No source-grounded executable security scenario qualified after complete indexed source reading and analysis.'});
+          reason:(unresolved?
+            'No source-grounded executable security scenario qualified after complete indexed source reading and analysis. '+
+              unavailable+' independently verified source-unavailable; '+
+              unresolved+' candidate properties unresolved ('+explicit+' explicitly dispositioned)'+
+              (blockerSummary?'; blockers: '+blockerSummary:'')+'.':
+            'No source-grounded executable security scenario qualified after complete indexed source reading and analysis.').slice(0,980)});
         const rejected=await limits.validateFinal?.(disposition);
         if(rejected)throw new Error('CONTROLLER_EMPTY_EXPERIMENT_REPORT_REJECTED: '+String(rejected));
         stageLock.completeReport(true);
@@ -1346,7 +2452,7 @@ export async function runLocalAudit(
       const onProgress=(progress:{contentCharacters:number;thinkingCharacters:number;toolCalls:number})=>{
         if(Date.now()-lastProgressLog<15000)return;
         lastProgressLog=Date.now();
-        void appendFile(logFile,"[MODEL_PROGRESS] "+JSON.stringify({turn:turn+1,elapsedMs:Date.now()-started,...progress})+"\\n").catch(()=>{});
+        void appendFile(logFile,"[MODEL_PROGRESS] "+JSON.stringify({turn:turn+1,elapsedMs:Date.now()-started,...progress})+"\n").catch(()=>{});
       };
       const requestMessages=profile.think
         ? assembled.requestMessages.map(m=>({...m,content:m.content.replaceAll('/no_think','')}))
@@ -1366,7 +2472,7 @@ export async function runLocalAudit(
           sourceEvidence:activeAnalysisPacket?.sourceEvidence||null,
           activeInstructionChars:activeAnalyzeInstruction.content.length,
           requestChars,messageBudget,context:settings.numCtx,
-          pending:stageLock?.analysisProgress.pendingIds.length})+'\\n');
+          pending:stageLock?.analysisProgress.pendingIds.length})+'\n');
       }
       // The graph has already specified the exact next read/verification.
       // Execute it rather than spending a Qwen turn asking for known arguments.
@@ -1787,82 +2893,81 @@ export async function runLocalAudit(
               next:controllerAction?.path||'final',excluded:controllerStalledPaths.size})+'\n');
         }
       } else if(fullIndexMode && !controllerAction)indexedSyntheticStalls=0;
-      const inferredStage=stageLock?.currentStage || (
-        constraints?.action?.length===1 && constraints.action[0]==='final'
-          ? 'REVIEW'
-          : (workflow && constraints?.action?.some(a=>a==='plan_probe'||a==='verify_source') ? 'EXPERIMENT' : 'ANALYZE')
-      );
-      const geminiBudgetAvailable=geminiAugmentCalls<geminiConfig.maxCallsPerRun && Date.now()>=geminiCooldownUntil;
-      const shouldInvokeGeminiFirst=!controllerAction && (
-        adapter==='gemini' ||
-        (geminiBudgetAvailable && shouldUseGeminiForStage(geminiConfig,inferredStage,Boolean(geminiEscalationReason)))
-      );
-      const turnModelLabel=shouldInvokeGeminiFirst ? geminiConfig.model : model;
       if(controllerAction) {
         await appendFile(logFile,'[CONTROLLER_OWNED_ACTION] '+JSON.stringify(controllerAction)+'\n');
         await recordToolActivity(logFile,{phase:'completed',tool:'controller_action',
           path:controllerAction.path,query:controllerAction.query,
           kind:controllerAction.answer,selectedAction:controllerAction.action,
           turn:turn+1,origin:'controller'});
-      } else {
+      }
+      const inferredStage=(stageLock?.currentStage || (analyzeModelPending ? "ANALYZE" : "EXPERIMENT"));
+      const geminiBudgetAvailable=!geminiPermanentlyDisabled && geminiConfig.enabled &&
+        geminiAugmentCalls<geminiConfig.maxCallsPerRun && Date.now()>=geminiCooldownUntil;
+      const shouldInvokeGeminiFirst=adapter!=="deterministic" && !controllerAction && (
+        adapter==="gemini" ||
+        (geminiBudgetAvailable && shouldUseGeminiForStage(geminiConfig,inferredStage,Boolean(geminiEscalationReason)))
+      );
+      const turnModelLabel=adapter==="deterministic" ? model : (shouldInvokeGeminiFirst ? geminiConfig.model : model);
+      if(!controllerAction) {
         await recordToolActivity(logFile,{phase:'started',tool:'model_generation',
           turn:turn+1,model:turnModelLabel,origin:'model'});
       }
       const result: {message?:Message;eval_count?:number;prompt_eval_count?:number;done_reason?:string;load_duration?:number;prompt_eval_duration?:number;eval_duration?:number;total_duration?:number;client_queue_ms?:number;provider?:string} = controllerAction ?
         {message:{role:'assistant',content:JSON.stringify(controllerAction)}} :
+        adapter!=="deterministic" ?
         await (async () => {
-          // A stalled Ollama request must not terminate a multi-hour investigation.
-          // Retry only the model generation; controller memory, read cursors,
-          // observations and completed probes remain unchanged.
           const endpoint=process.env.AUTOHACK_OLLAMA_URL || "http://127.0.0.1:11434/api/chat";
           const request={ model, stream: false, think: profile.think, messages:requestMessages,
-          ...(structured ? {format:sanitizeOllamaFormatSchema(requestSchema)} : {tools:availableTools}),
-          keep_alive:process.env.LOCAL_OLLAMA_KEEP_ALIVE||"30m",
-          options: { num_predict:turnGenerationLimit,
-            ...(limits.numCtx === undefined ? {} : {num_ctx:settings.numCtx}),
-            ...(limits.numThreads === undefined ? {} : {num_thread:settings.numThreads}), ...profile.options } };
-
+            ...(structured ? {format:sanitizeOllamaFormatSchema(requestSchema)} : {tools:availableTools}),
+            keep_alive:process.env.LOCAL_OLLAMA_KEEP_ALIVE||"30m",
+            options: { num_predict:turnGenerationLimit,
+              ...(limits.numCtx === undefined ? {} : {num_ctx:settings.numCtx}),
+              ...(limits.numThreads === undefined ? {} : {num_thread:settings.numThreads}), ...profile.options } };
           const tryGeminiAugment=async (reason:string,signal:AbortSignal,progressHandler:(progress:any)=>void)=>{
             geminiAugmentCalls++;
             const callNumber=geminiAugmentCalls;
-            await appendFile(logFile,'[GEMINI_AUGMENT_CALL] '+JSON.stringify({
+            await appendFile(logFile,"[GEMINI_AUGMENT_CALL] "+JSON.stringify({
               turn:turn+1,stage:inferredStage,model:geminiConfig.model,
-              mode:adapter==='gemini'?'adapter':geminiConfig.mode,
-              reason,callNumber,maxCalls:geminiConfig.maxCallsPerRun})+'\n');
+              mode:adapter==="gemini"?"adapter":geminiConfig.mode,
+              reason,callNumber,maxCalls:geminiConfig.maxCallsPerRun})+"\n");
             try {
               const res=await postGeminiChat(request,signal,{config:geminiConfig,onProgress:progressHandler});
-              geminiEscalationReason='';
+              geminiEscalationReason="";
               return res;
             } catch(error) {
               if(controller.signal.aborted)throw error;
               const info=isGeminiFallbackableError(error,geminiConfig.apiKey);
-              geminiEscalationReason='';
-              if(adapter==='gemini' && !geminiConfig.fallbackToOllama)throw error;
+              geminiEscalationReason="";
+              if(adapter==="gemini" && !geminiConfig.fallbackToOllama)throw error;
+              if(info.isPermanentAuthError){
+                geminiPermanentlyDisabled=true;
+                await appendFile(logFile,"[GEMINI_AUGMENT_DISABLED] "+JSON.stringify({
+                  turn:turn+1,stage:inferredStage,model:geminiConfig.model,reason:info.reason})+"\n");
+                return null;
+              }
               const cooldownMs=info.isRateLimit ? 60_000 : 15_000;
               geminiCooldownUntil=Date.now()+cooldownMs;
-              await appendFile(logFile,'[GEMINI_AUGMENT_FALLBACK] '+JSON.stringify({
+              await appendFile(logFile,"[GEMINI_AUGMENT_FALLBACK] "+JSON.stringify({
                 turn:turn+1,stage:inferredStage,model:geminiConfig.model,
-                isRateLimit:info.isRateLimit,cooldownMs,reason:info.reason})+'\n');
+                isRateLimit:info.isRateLimit,cooldownMs,reason:info.reason})+"\n");
               return null;
             }
           };
-
           if(shouldInvokeGeminiFirst) {
             const gemAttemptController=new AbortController();
             const gemSignal=AbortSignal.any([controller.signal,gemAttemptController.signal]);
             const gemProgress=(progress:any)=>{ onProgress?.(progress); };
-            const gemReason=adapter==='gemini' ? 'adapter_gemini' : (geminiEscalationReason || 'stage_primary');
+            const gemReason=adapter==="gemini" ? "adapter_gemini" : (geminiEscalationReason || "stage_primary");
             const gemRes=await tryGeminiAugment(gemReason,gemSignal,gemProgress);
             if(gemRes) return gemRes;
           }
-
           for(let attempt=1;attempt<=5;attempt++) {
             controller.signal.throwIfAborted();
             const attemptController=new AbortController();
             let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
             const resetInactivity=()=>{
               clearTimeout(inactivityTimer);
-              inactivityTimer=setTimeout(()=>attemptController.abort('model_request_stalled'),12*60*1000);
+              inactivityTimer=setTimeout(()=>attemptController.abort("model_request_stalled"),12*60*1000);
             };
             resetInactivity();
             const progressHandler=(progress:any)=>{
@@ -1871,48 +2976,165 @@ export async function runLocalAudit(
             };
             const signal=AbortSignal.any([controller.signal,attemptController.signal]);
             try {
-              const res=await (adapter==='qwen-agent'?postQwenAgentJson:postOllamaChat)(
+              const res=await (adapter==="qwen-agent"?postQwenAgentJson:postOllamaChat)(
                 endpoint,request,signal,{onProgress:progressHandler});
               return res;
             } catch(error) {
               if(controller.signal.aborted)throw error;
-              // If local Ollama stalls/fails during a Gemini-augmented stage, escalate once
-              // to Gemini before exhausting local retries.
-              if(attempt>=2 && !shouldInvokeGeminiFirst && geminiConfig.enabled &&
+              if(attempt>=2 && !shouldInvokeGeminiFirst && !geminiPermanentlyDisabled && geminiConfig.enabled &&
                  geminiAugmentCalls<geminiConfig.maxCallsPerRun && Date.now()>=geminiCooldownUntil &&
                  shouldUseGeminiForStage(geminiConfig,inferredStage,true)) {
-                const gemRes=await tryGeminiAugment('qwen_transport_error',signal,progressHandler);
+                const gemRes=await tryGeminiAugment("qwen_transport_error",signal,progressHandler);
                 if(gemRes) return gemRes;
               }
               if(attempt===5){
-                if(stageLock?.currentStage==='ANALYZE' && analyzeModelPending){
-                  await appendFile(logFile,'[ANALYSIS_MODEL_UNAVAILABLE] '+JSON.stringify({
+                if(stageLock?.currentStage==="ANALYZE" && analyzeModelPending){
+                  await appendFile(logFile,"[ANALYSIS_MODEL_UNAVAILABLE] "+JSON.stringify({
                     turn:turn+1,attempts:attempt,reason:String(error).slice(0,200),
-                    pendingIds:stageLock.analysisProgress.pendingIds,retainedControllerMemory:true})+'\n');
-                  return {message:{role:'assistant',content:JSON.stringify({
-                    action:'analysis_unavailable',path:'',query:'',answer:'model_transport_retries_exhausted'})}};
+                    pendingIds:stageLock.analysisProgress.pendingIds,retainedControllerMemory:true})+"\n");
+                  return {message:{role:"assistant",content:JSON.stringify({
+                    action:"analysis_unavailable",path:"",query:"",answer:"model_transport_retries_exhausted"})}};
                 }
-                if(stageLock?.currentStage==='REVIEW' && stageLock.candidateCount>0 && stageLock.outcomeCounts.observed===0){
-                  await appendFile(logFile,'[REVIEW_MODEL_UNAVAILABLE] '+JSON.stringify({
+                if(stageLock?.currentStage==="REVIEW" && stageLock.candidateCount>0 && stageLock.outcomeCounts.observed===0){
+                  await appendFile(logFile,"[REVIEW_MODEL_UNAVAILABLE] "+JSON.stringify({
                     turn:turn+1,attempts:attempt,reason:String(error).slice(0,200),
-                    outcomes:stageLock.outcomeCounts,retainedControllerMemory:true})+'\n');
-                  return {message:{role:'assistant',content:JSON.stringify({
-                    action:'final',path:'',query:'',answer:''})}};
+                    outcomes:stageLock.outcomeCounts,retainedControllerMemory:true})+"\n");
+                  return {message:{role:"assistant",content:JSON.stringify({
+                    action:"final",path:"",query:"",answer:""})}};
                 }
                 throw error;
               }
-              await appendFile(logFile,'[MODEL_REQUEST_RECOVERY] '+JSON.stringify({
+              await appendFile(logFile,"[MODEL_REQUEST_RECOVERY] "+JSON.stringify({
                 turn:turn+1,attempt,reason:String(error).slice(0,200),
-                retainedControllerMemory:true})+'\n');
+                retainedControllerMemory:true})+"\n");
               await new Promise(r => setTimeout(r, Math.min(attempt * 4000, 15000)));
             } finally {clearTimeout(inactivityTimer);}
           }
-          throw new Error('Model request retries exhausted');
-        })() as { message?: Message; eval_count?: number; prompt_eval_count?: number; done_reason?: string; load_duration?:number; prompt_eval_duration?:number; eval_duration?:number; total_duration?:number; client_queue_ms?:number; provider?:string };
-      const turnProvider:'controller'|'ollama'|'gemini'=controllerAction ? 'controller' : (result.provider==='gemini' ? 'gemini' : 'ollama');
+          throw new Error("Model request retries exhausted");
+        })() :
+        await (async () => {
+          const activeLeadMeta=stageLock?.currentStage==='ANALYZE' && analyzeModelPending ? nextAnalysisPacket() : undefined;
+          const activePacket=activeLeadMeta ? analysisPackets.get(activeLeadMeta.id) : undefined;
+          const completedReadPaths=[...new Set([...(workflow?.snapshot().readPaths || []), ...terminalReadPages.keys()])];
+          const snapshotMap=new Map<string,SourceSnapshot>();
+          for(const snap of deterministicSourceSnapshots)snapshotMap.set(snap.path,snap);
+          const extraPaths=new Set<string>();
+          if(activePacket?.path && !snapshotMap.has(activePacket.path))extraPaths.add(activePacket.path);
+          for(const rp of completedReadPaths.slice(-12)){
+            if(!snapshotMap.has(rp))extraPaths.add(rp);
+          }
+          for(const sp of extraPaths){
+            try {
+              const full=await safePath(sp);
+              const content=await readFile(full,'utf8');
+              snapshotMap.set(sp,{path:sp,sha256:createHash('sha256').update(content).digest('hex'),content});
+            }catch{}
+          }
+          const snapshots=[...snapshotMap.values()];
+          if(!deterministicProgramGraph && snapshots.length>0){
+            deterministicProgramGraph=buildProgramFactsGraph(
+              {sources:snapshots,staticLeads:limits.staticLeads||[]},
+              createHostFactsAdapters(),
+            );
+            hypothesisCache.clear();
+            generatedHypothesesCache=null;
+          }
+          let activeDeclarations:SolidityProbeDeclaration[]|undefined;
+          if(activePacket?.path?.endsWith('.sol')){
+            activeDeclarations=deterministicDeclarationsCache.get(activePacket.path);
+            if(!activeDeclarations){
+              try {
+                const full=await safePath(activePacket.path);
+                activeDeclarations=await solidityIndex.probeMenu(full,256);
+                deterministicDeclarationsCache.set(activePacket.path,activeDeclarations);
+              }catch{}
+            }
+          }
+          const existingExperimentIds=new Set<string>();
+          for(const entry of stagedPlans){
+            existingExperimentIds.add(entry.id);
+            existingExperimentIds.add(JSON.stringify([
+              entry.plan.path,entry.plan.query,entry.plan.hypothesis,entry.plan.sequence,
+            ]));
+          }
+          const activeRepoCommit=activePacket?.sourceCommit ||
+            (activePacket?.path ? sourceRevision(activePacket.path) || '' : '');
+          const observedCases=(workflow?.snapshot().observations || [])
+            .filter(o=>o.status==='behavior_observed' && typeof o.caseId==='string' && /^[a-f0-9]{64}$/.test(o.caseId))
+            .map(o=>({caseId:o.caseId!,path:o.path,selector:o.function,kind:o.kind}));
+          const recoveredFinalJson=(stageLock?.currentStage==='REVIEW' || stageLock?.currentStage==='REPORT' ||
+            (constraints?.action?.length===1 && constraints.action[0]==='final')) && limits.recoverFinal
+            ? await limits.recoverFinal() : null;
+          let lastEscalation:ClosedLoopLeadResult|null=null;
+          let lastAnalysisResult:DeterministicAnalysisResult|null=null;
+          const detAction=driveDeterministicAuditTurn({
+            stage:stageLock?.currentStage,
+            analyzeModelPending,
+            activeLead:activePacket ? {
+              leadId:activePacket.id,
+              path:activePacket.path,
+              selector:activePacket.selector,
+              sourceEvidence:activePacket.sourceEvidence,
+              sourceExcerpt:activePacket.sourceExcerpt,
+            } : null,
+            pendingLeadIds:stageLock?.analysisProgress.pendingIds || [],
+            sources:snapshots,
+            graph:deterministicProgramGraph||undefined,
+            repositoryCommit:activeRepoCommit,
+            declarations:activeDeclarations,
+            existingExperimentIds,
+            staticLeads:limits.staticLeads || [],
+            constraints,
+            requestSchema,
+            initialSourcePaths:limits.initialSourcePaths || [],
+            readPaths:completedReadPaths,
+            sourceIndexedCount:stageLock?.coverage.count,
+            sourceReadCount:stageLock?.coverage.completedCount,
+            candidateCoverage:analysisProgressStore?.counts,
+            outcomes:stageLock?.outcomeCounts,
+            observedCases,
+            recoveredFinalJson,
+            escalationCache:deterministicEscalationCache,
+            repositoryDir:cwd,
+            onEscalation:(res)=>{lastEscalation=res;},
+            onAnalysisResult:(res)=>{lastAnalysisResult=res; if(activePacket)analysisResults.set(activePacket.id,res);},
+          });
+          if(lastAnalysisResult && ((lastAnalysisResult as DeterministicAnalysisResult).unresolvedReasons.length>0 || (lastAnalysisResult as DeterministicAnalysisResult).constructionFeasibility.attempted)){
+            const ar=lastAnalysisResult as DeterministicAnalysisResult;
+            if(ar.unresolvedReasons.length>0){
+              await appendFile(logFile,'[DETERMINISTIC_EXPERIMENT_UNRESOLVED] '+JSON.stringify({
+                turn:turn+1,leadId:detAction.leadId,path:detAction.path,query:detAction.query,
+                analyticalStatus:ar.analyticalDisposition.status,
+                constructionAttempted:ar.constructionFeasibility.attempted,
+                constructionFeasible:ar.constructionFeasibility.feasible,
+                candidateCount:ar.experimentCandidates.length,
+                unresolvedCategories:ar.constructionFeasibility.unresolvedCategories,
+                unresolvedReasons:ar.unresolvedReasons.slice(0,4),
+              })+'\n');
+            }
+          }
+          if(lastEscalation && ((lastEscalation as ClosedLoopLeadResult).steps.length>0 || (lastEscalation as ClosedLoopLeadResult).escalatedAdapters.length>0 || (lastEscalation as ClosedLoopLeadResult).reconsidered)) {
+            const esc=lastEscalation as ClosedLoopLeadResult;
+            await appendFile(logFile,'[DETERMINISTIC_ESCALATION] '+JSON.stringify({
+              turn:turn+1,leadId:detAction.leadId,path:detAction.path,query:detAction.query,
+              initialAction:esc.initialDecision.action,finalAction:esc.finalDecision.action,
+              reconsidered:esc.reconsidered,adapters:esc.escalatedAdapters,
+              factsAdded:esc.addedFacts.length,edgesAdded:esc.addedEdges.length,
+              fromCache:esc.fromCache,
+              steps:esc.steps.map(st=>({
+                adapter:st.adapter,attempted:st.attempted,status:st.status,
+                reason:st.reason,factsAdded:st.factsAdded,edgesAdded:st.edgesAdded,
+                elapsedMs:st.elapsedMs,
+              }))})+'\n');
+          }
+          await appendFile(logFile,'[DETERMINISTIC_DRIVER_ACTION] '+JSON.stringify({
+            turn:turn+1,stage:stageLock?.currentStage||'default',action:detAction.action,
+            path:detAction.path,query:detAction.query,leadId:detAction.leadId})+'\n');
+          return {message:{role:'assistant',content:JSON.stringify(detAction)},eval_count:0,prompt_eval_count:0,done_reason:'deterministic'};
+        })();
+      const turnProvider:"controller"|"ollama"|"gemini"|"deterministic"=controllerAction ? "controller" : (adapter==="deterministic" ? "deterministic" : (result.provider==="gemini" ? "gemini" : "ollama"));
       if(!controllerAction)await recordToolActivity(logFile,{
-        phase:'completed',tool:'model_generation',turn:turn+1,
-        model:result.provider==='gemini'?geminiConfig.model:model,
+        phase:'completed',tool:'model_generation',turn:turn+1,model:result.provider==="gemini"?geminiConfig.model:model,
         durationMs:Date.now()-started,origin:'model',
         generatedTokens:result.eval_count ?? null,
         promptTokens:result.prompt_eval_count ?? null});
@@ -1933,7 +3155,7 @@ export async function runLocalAudit(
         catch {
           if(stageLock?.currentStage==='ANALYZE' && analyzeModelPending){
             analyzeTurnsRemaining--;
-            if(turnProvider==='ollama')geminiEscalationReason='qwen_invalid_json_action';
+            if(turnProvider==="ollama")geminiEscalationReason="qwen_invalid_json_analyze";
             await appendFile(logFile,'[ANALYSIS_EXPERIMENT_REJECTED] '+
               JSON.stringify({reason:'invalid_json_action',remainingTurns:analyzeTurnsRemaining})+'\n');
             if(analyzeTurnsRemaining>0) {
@@ -2229,7 +3451,7 @@ export async function runLocalAudit(
             else if(action.action==='assess_lead'&&(!action.hypothesis?.trim()||action.hypothesis.trim().length<12))
               error='assess_lead requires a falsifiable source-backed hypothesis';
             if(error){
-              if(turnProvider==='ollama')geminiEscalationReason='qwen_lead_rejected';
+              if(turnProvider==="ollama")geminiEscalationReason="qwen_lead_rejected";
               await appendFile(logFile,'[ANALYSIS_LEAD_REJECTED] '+JSON.stringify({
                 leadId:(action as typeof action & {leadId?:string}).leadId,path:action.path,query:action.query,
                 error,remainingTurns:analyzeTurnsRemaining})+'\n');
@@ -2240,6 +3462,9 @@ export async function runLocalAudit(
                 hypothesis:action.action==='defer_lead'?'No supported executable property':action.hypothesis!,
                 disposition:action.action==='defer_lead'?'defer':'test',
                 reason:action.answer.trim().slice(0,700)},'model');
+              // A verified disposition is real forward progress: refund the
+              // action's turn so the batch window limits retries, not work.
+              analyzeTurnsRemaining++;
               await appendFile(logFile,'['+(action.action==='defer_lead'?'ANALYSIS_LEAD_DEFERRED':'ANALYSIS_LEAD_ASSESSED')+'] '+
                 JSON.stringify({leadId:packet!.id,path:packet!.path,selector:packet!.selector,
                   reason:action.answer.trim().slice(0,300),
@@ -2271,7 +3496,7 @@ export async function runLocalAudit(
               const parsedSeq=soliditySequenceSchema.safeParse(action.sequence);
               if(!declared)acceptError='Undeclared Solidity Contract.function selector: '+action.query;
               else if(!parsedSeq.success)acceptError='Invalid solidity_sequence: '+parsedSeq.error.issues.map(i=>i.path.join('.')+': '+i.message).slice(0,4).join('; ');
-              else if(!parsedSeq.data.steps.some(s=>s.operation!=='eth_balance'&&s.function.split('(')[0]===fnName))acceptError='Sequence steps must invoke '+fnName;
+              else if(!parsedSeq.data.steps.some(s=>(s.operation==='send'||s.operation==='call'||s.operation==='observe')&&s.function.split('(')[0]===fnName))acceptError='Sequence steps must invoke '+fnName;
               else if(!parsedSeq.data.steps.some(step=>step.operation==='call'||(step.operation==='send'&&step.expectRevert===true)))
                 acceptError='Security experiment requires a source-derived call assertion or expected revert, not only exploratory observations.';
               else {
@@ -2299,6 +3524,9 @@ export async function runLocalAudit(
                     sourceEvidence:[proposedLead!.sourceEvidence],
                     hypothesis:plan.hypothesis,disposition:'test',
                     reason:'Accepted distinct source-derived assertion and schema-valid local experiment'},'model');
+                  // Accepted source-bound experiments replenish the batch
+                  // window; only malformed or rejected work consumes it.
+                  analyzeTurnsRemaining++;
                   await appendFile(logFile,'[ANALYSIS_MODEL_EXPERIMENT_ADDED] '+JSON.stringify({
                     leadId:proposedLead!.id,experimentId:acceptedId,path:action.path,
                      selector:action.query,remainingTurns:analyzeTurnsRemaining})+'\n');
@@ -2308,12 +3536,10 @@ export async function runLocalAudit(
               acceptError=String(error).slice(0,200);
             }
           }
-          if(acceptError){
-            if(turnProvider==='ollama')geminiEscalationReason='qwen_experiment_rejected';
-            await appendFile(logFile,'[ANALYSIS_EXPERIMENT_REJECTED] '+
+          if(acceptError && turnProvider==="ollama")geminiEscalationReason="qwen_experiment_rejected";
+          if(acceptError)await appendFile(logFile,'[ANALYSIS_EXPERIMENT_REJECTED] '+
             JSON.stringify({path:action.path,selector:action.query,error:acceptError,
               remainingTurns:analyzeTurnsRemaining})+'\n');
-          }
           messages.push({role:'user',content:acceptError
             ? 'discover_experiment rejected: '+acceptError+'. '+analysisPacketPrompt()
             : 'Accepted discover_experiment ('+action.query+'). Remaining ANALYZE turns: '+analyzeTurnsRemaining+'. '+analysisPacketPrompt()});
@@ -2380,7 +3606,6 @@ export async function runLocalAudit(
           else workflow!.feedback(workflowError);
           consecutiveWorkflowRejections=lastWorkflowRejection===workflowError?consecutiveWorkflowRejections+1:1;
           lastWorkflowRejection=workflowError;
-          if(turnProvider==='ollama')geminiEscalationReason='qwen_workflow_rejected';
           await appendFile(logFile,'[WORKFLOW_REJECTED] '+workflowError+'\n');
           // Do not waste the remaining turns on a repeated untestable plan.
           // Choose an already-ranked unread source, never a fabricated target.
@@ -2431,7 +3656,6 @@ export async function runLocalAudit(
                 ' Inspect actual declarations'+(action.path.endsWith('.sol')?' with outline_solidity':' in the source')+'; do not guess names.';
               const feedback='No matching source function declaration for '+action.query+'; no probe was run.'+suffix;
               workflow.feedback(feedback);
-              if(turnProvider==='ollama')geminiEscalationReason='qwen_plan_rejected';
               await appendFile(logFile,'[PLAN_REJECTED] '+feedback+'\n');
               if(workflow.rejectedRequiredProbePlan())
                 await appendFile(logFile,'[REQUIRED_PROBE_PLAN_RELEASED] Repeated undeclared plans; reopen investigation\n');
@@ -2651,8 +3875,11 @@ export async function runLocalAudit(
                 (limits.initialSourcePaths||[]).includes(caller)) {
               try {
                 const full=await safePath(caller);
-                let offset=0, pages=0, seenLines=0, reached=false;
-                while(pages++<32) {
+                let offset=0, seenLines=0, reached=false;
+                // Keep reading until the claimed line is covered or source
+                // pagination reaches a verified terminal/stalled condition.
+                // A fixed page count rejected valid late-file evidence.
+                while(true) {
                   const page=await readSourcePage(full,offset,pageSize);
                   if(!page.text || page.end<=page.start)break;
                   const action={action:'read_file',path:caller,query:'',answer:'',offset};
@@ -2933,6 +4160,9 @@ export async function runLocalAudit(
         controller.signal.throwIfAborted();
         await appendFile(logFile, "[TOOL] " + call.function.name + "\n");
         let output: string;
+        // The model sees a context-fitted summary; acceptance uses the exact
+        // independent verifier bytes from before fitAuditToolOutput.
+        let executedVerifierOutput:string|undefined;
         let fatalToolError:string|undefined;
         let activityCount:number|undefined;
         let completedActionKey:string|undefined;
@@ -3170,6 +4400,7 @@ export async function runLocalAudit(
               if(["behavior_observed","behavior_not_observed"].includes(result.status))
                 allowance.probe(JSON.stringify([relative(root,full),call.function.arguments?.query,kind,sequence]),turn+1);
             }catch{}
+            executedVerifierOutput=output;
           } else if (name === "list_files") {
             output = JSON.stringify(await listSourcePage(full,offset));
           } else if (name === "search_files") {
@@ -3226,7 +4457,7 @@ export async function runLocalAudit(
               output=fitted;
             } catch {
               output=fitOutput(JSON.stringify(await readSourcePage(full,offset,pageSize))).output;
-              await appendFile(logFile,'[PROBE_MENU_FIT_FALLBACK] '+JSON.stringify({path:relative(root,full),offset})+'\\n');
+              await appendFile(logFile,'[PROBE_MENU_FIT_FALLBACK] '+JSON.stringify({path:relative(root,full),offset})+'\n');
             }
           } else output=fitOutput(output).output;
           if(name==='read_file') {
@@ -3290,24 +4521,77 @@ export async function runLocalAudit(
             if(count>=3)fatalToolError="AUDIT_STALLED: repeated missing source path after corrective feedback; inspection incomplete";
           }
         }
+        const fullVerifierOutput=unfittedVerifierTranscript(executedVerifierOutput,output);
         if(stageLock && activeStageCandidate &&
           ['verify_source','verify_python'].includes(call.function.name)){
           let outcome:Outcome='incomplete';
           try{
-            const status=String(JSON.parse(output).status||'');
+            const status=String(JSON.parse(fullVerifierOutput).status||'');
             outcome=status==='behavior_observed'?'observed':
               status==='observation_only'?'observation_only':
               status==='behavior_not_observed'?'not_observed':
               status.startsWith('unsupported')||status.startsWith('blocked')?'unsupported':
               status==='invalid_probe'?'rejected':'incomplete';
           }catch{}
+          // A verifier status cannot certify a security experiment from an
+          // unrecognized source revision. Match the executed Solidity file SHA
+          // to the exact acquired source snapshot BEFORE recording completion.
+          let sourceMismatch="";
+          const activeEntry=stagedPlans.find(item=>item.id===activeStageCandidate);
+          if((outcome==="observed"||outcome==="not_observed")&&
+            activeEntry?.plan.answer==="solidity_sequence"){
+            const expected=deterministicSourceSnapshots.find(src=>
+              src.path===activeEntry.plan.path);
+            let reported="";
+            try{
+              const value=JSON.parse(fullVerifierOutput) as {source_sha256?:unknown};
+              if(typeof value.source_sha256==="string")reported=value.source_sha256;
+            }catch{}
+            if(!expected||reported!==expected.sha256){
+              sourceMismatch="verifier_source_sha256_mismatch:"+
+                (expected?.sha256||"source_snapshot_missing")+":"+reported;
+              outcome="incomplete";
+              await appendFile(logFile,"[EXPERIMENT_SOURCE_IDENTITY_BLOCKED] "+
+                JSON.stringify({experimentId:activeStageCandidate,
+                  targetPath:activeEntry.plan.path,expectedSha:expected?.sha256,
+                  observedSha:reported})+"\n");
+            }
+          }
           stageLock.finishExperiment(activeStageCandidate,outcome);
+          if(analysisProgressStore &&
+            [...analysisProgressStore.records.values()].some(r=>r.experimentIds.includes(activeStageCandidate!))){
+            const verifierDigest=createHash('sha256').update(fullVerifierOutput).digest('hex');
+            let caseId='';
+            let detail='';
+            try{
+              const parsed=JSON.parse(fullVerifierOutput) as {caseId?:string|null;detail?:string;reason?:string};
+              caseId=typeof parsed.caseId==='string'?parsed.caseId:'';
+              detail=String(parsed.detail||parsed.reason||'');
+            }catch{detail='unparseable_verifier_evidence:'+fullVerifierOutput.slice(0,400).replace(/[\\r\\n]+/g,' ');}
+            const evidenceId=createHash('sha256').update(JSON.stringify([
+              activeStageCandidate,caseId,verifierDigest])).digest('hex');
+            if(outcome==='observed'||outcome==='not_observed'){
+              analysisProgressStore.markExperimentCompleted(activeStageCandidate,{
+                result:outcome,verifierDigest,evidenceId,
+              });
+              // Do not erase an inconclusive queue outcome until the progress
+              // store proves its new, source-identified verifier replacement.
+              for(const previous of analysisProgressStore
+                .retirableInconclusiveExperiments(activeStageCandidate))
+                stageLock.retireVerifiedInconclusive(previous,activeStageCandidate);
+            }else analysisProgressStore.recordInconclusive(activeStageCandidate,
+              outcome,evidenceId,sourceMismatch||detail||'no_conclusive_falsifier');
+            await analysisProgressStore.save();
+            limits.onCandidateCoverage?.(analysisProgressStore.counts);
+          }
           await appendFile(logFile,'[STAGED_EXPERIMENT_RESULT] '+
             JSON.stringify({id:activeStageCandidate,outcome})+'\n');
           activeStageCandidate=null;
         }
         if(['verify_source','verify_python'].includes(call.function.name) && !output.startsWith('Tool error:')) {
-          const result=JSON.parse(output);
+          // Archive the canonical verifier transcript, not an excerpted
+          // context envelope that omits the executed source identity.
+          const result=JSON.parse(fullVerifierOutput);
           const sourcePath=String(call.function.arguments?.path||'');
           const id=await controllerArchive?.append('probe',{
             path:sourcePath,function:call.function.arguments?.query,
@@ -3496,6 +4780,10 @@ export async function runLocalAudit(
       throw new Error(`Ollama audit timed out after ${Math.round((allowance.deadline-auditStartedAt)/1000)} seconds; check model load/CPU contention and the turn timing log`);
     throw error;
   } finally {
+    if(analysisProgressStore){
+      limits.onCandidateCoverage?.(analysisProgressStore.counts);
+      await appendFile(logFile,"[FINAL_CANDIDATE_COVERAGE] "+JSON.stringify(analysisProgressStore.counts)+"\n").catch(()=>{});
+    }
     if(controller.signal.aborted)stoppingReason=controller.signal.reason === "operator_cancelled" ? "Cancelled by operator" : "Audit deadline reached";
     await writeFile(logFile+".summary.json",JSON.stringify({startedAt:new Date(auditStartedAt).toISOString(),
       endedAt:new Date().toISOString(),model,adapter,profile:modelProfile().name,workflow:workflow?.snapshot(),turns:usedTurns,successfulReads,stoppingReason,finalAnswer,hypotheses,

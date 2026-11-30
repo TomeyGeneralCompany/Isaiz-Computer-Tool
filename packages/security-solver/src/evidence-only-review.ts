@@ -1,3 +1,4 @@
+import { evaluateDeterministicEvidenceReview, isDeterministicMode, type DeterministicReviewEvidence } from "./deterministic";
 import {appendFile} from 'node:fs/promises';
 import {postOllamaChat} from '../../core/src/ollama-chat';
 import {postGeminiChat,resolveGeminiAugmentConfig,shouldUseGeminiForStage,isGeminiFallbackableError} from '../../core/src/gemini-chat';
@@ -22,7 +23,22 @@ export async function runEvidenceOnlyReview(input:{
   validate:(answer:string)=>string|null|Promise<string|null>;
   maxAttempts?:number;
   transport?:(payload:Record<string,unknown>,signal:AbortSignal)=>Promise<VerdictResponse>;
+  verifiedEvidence?:DeterministicReviewEvidence|null;
 }):Promise<string>{
+  if(!input.transport && (isDeterministicMode() || input.model==="deterministic")){
+    input.signal.throwIfAborted();
+    if(!input.schema||!Object.keys(input.schema).length)throw new Error("Independent reviewer requires a nonempty verdict schema");
+    await appendFile(input.logFile,"[EVIDENCE_ONLY_REVIEW_DETERMINISTIC] "+JSON.stringify({source:"typed_controller_evidence"})+"\n");
+    const detResult=evaluateDeterministicEvidenceReview(input.verifiedEvidence);
+    const detAnswer=JSON.stringify(detResult);
+    const detFeedback=await input.validate(detAnswer);
+    if(detFeedback){
+      await appendFile(input.logFile,"[EVIDENCE_ONLY_REVIEW_REJECTED] "+JSON.stringify({reason:detFeedback.slice(0,600)})+"\n");
+      throw new Error("Deterministic evidence-only review failed validation: "+detFeedback.slice(0,600));
+    }
+    await appendFile(input.logFile,"[EVIDENCE_ONLY_REVIEW_ACCEPTED] "+JSON.stringify({mode:"deterministic"})+"\n");
+    return detAnswer;
+  }
   const attempts=input.maxAttempts??3;
   if(!Number.isSafeInteger(attempts)||attempts<1||attempts>5)
     throw new Error('Invalid independent review attempt limit');

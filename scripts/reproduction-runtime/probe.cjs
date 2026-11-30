@@ -46,6 +46,35 @@ async function javascript() {
   }
   return [await fn(control), await fn(attack)];
 }
+async function javascriptPropertyBatch() {
+  const module = await import(pathToFileURL(sourceFile(spec.file)).href);
+  const fn = module[spec.function] ?? module.default?.[spec.function];
+  if (typeof fn !== 'function') throw new Error('Exported function required');
+  const mode = spec.property || 'no_raw_html_reflection';
+  const inputs = Array.isArray(spec.inputs) ? spec.inputs : [];
+  if (inputs.length < 1 || inputs.length > 64) throw new Error('Invalid property batch inputs');
+  const results = [];
+  for (const rawInput of inputs) {
+    if (typeof rawInput !== 'string' || rawInput.length > 2048) throw new Error('Invalid property input');
+    try {
+      if (mode === 'no_prototype_pollution') {
+        const target = {};
+        const payload = JSON.parse('{"' + rawInput.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '":{"lotusPolluted":true}}');
+        await fn(target, payload);
+        const polluted = ({}).lotusPolluted === true || Object.prototype.lotusPolluted === true;
+        if (polluted) { delete Object.prototype.lotusPolluted; }
+        results.push({ input: rawInput, ok: true, protoPolluted: polluted });
+      } else {
+        const val = await fn(rawInput);
+        const out = val === undefined || val === null ? '' : String(val).slice(0, 4096);
+        results.push({ input: rawInput, ok: true, output: out });
+      }
+    } catch (err) {
+      results.push({ input: rawInput, ok: false, error: String(err && err.message ? err.message : err).slice(0, 300) });
+    }
+  }
+  return { property: mode, results };
+}
 async function javascriptSequence() {
   const module = await import(pathToFileURL(sourceFile(spec.file)).href);
   const sequence = spec.sequence;
@@ -159,11 +188,11 @@ contract TomeyERC1155ProbeHarness is ERC1155Upgradeable {
     }
   }
   const compileSources = {[spec.file]: {content: harnessSource}, ...(deployment ? {[deployment.file]:{content:derivedText}} : {}), ...preparationSources};
-  const compileWith = (compilerSettings) => JSON.parse(solc.compile(JSON.stringify({
-    language: 'Solidity',
-    sources: compileSources,
-    settings: {...compilerSettings, evmVersion, outputSelection: {'*': {'*': ['abi', 'evm.bytecode.object']}}}
-  }), {import: solidityImport}));
+  // Compile each acquired preparation source with the compiler version named
+  // by its own pragma. Never rewrite source or fabricate a replacement.
+  const {compileSoliditySourceGroups}=require('./solidity-compiler.cjs');
+  const compilerGroups=new Set(Object.values(compileSources).map(entry=>
+    resolveSolc(entry.content).solc.version()));
   const parts = effectiveSpec.function.split('.');
   const functionName = parts.pop();
   const contractName = deployment ? deployment.contract : parts.pop();
@@ -176,25 +205,23 @@ contract TomeyERC1155ProbeHarness is ERC1155Upgradeable {
       const prepDeploys = (sequenceMode && spec.sequence.preparation && Array.isArray(spec.sequence.preparation.deployments))
         ? spec.sequence.preparation.deployments : [];
       const targetCached = cached?.contracts?.[selectedFile]?.[contractName];
-      const hasTarget = Boolean(targetCached?.evm?.bytecode?.object && Array.isArray(targetCached?.abi));
+      const hasTarget = Boolean(targetCached?.evm?.bytecode?.object &&
+        targetCached?.evm?.bytecode?.linkReferences && Array.isArray(targetCached?.abi));
       const hasPrep = prepDeploys.every(item => Boolean(
         cached?.contracts?.[item.file]?.[item.contract]?.evm?.bytecode?.object &&
+        cached?.contracts?.[item.file]?.[item.contract]?.evm?.bytecode?.linkReferences &&
         Array.isArray(cached?.contracts?.[item.file]?.[item.contract]?.abi)
       ));
-      if (cached && cached.evmVersion === evmVersion && hasTarget && hasPrep) {
+      if (compilerGroups.size===1&&cached&&cached.evmVersion===evmVersion&&hasTarget&&hasPrep) {
         compiled = { contracts: cached.contracts, errors: [] };
         cacheHit = true;
       }
     }
   } catch {}
   if (!compiled) {
-    compiled = compileWith(spec.compilerSettings);
-    let errors = (compiled.errors || []).filter(e => e.severity === 'error');
-    if (errors.length && sequenceMode && !spec.compilerSettings?.optimizer &&
-        errors.some(e => /stack too deep/i.test(String(e.formattedMessage || e.message || '')))) {
-      compiled = compileWith({ ...(spec.compilerSettings || {}), optimizer: { enabled: true, runs: 200 } });
-      errors = (compiled.errors || []).filter(e => e.severity === 'error');
-    }
+    compiled = compileSoliditySourceGroups(compileSources,resolveSolc,
+      spec.compilerSettings,sequenceMode,solidityImport).compiled;
+    const errors = (compiled.errors || []).filter(e => e.severity === 'error');
     if (errors.length) {
       const error = new Error(errors.map(e => e.formattedMessage).join('\n').slice(0, 2000));
       error.missingImports = [...missingImports];
@@ -214,15 +241,18 @@ contract TomeyERC1155ProbeHarness is ERC1155Upgradeable {
   // In sequenceMode, Ganache runs with allowUnlimitedContractSize: true and a
   // 30M block gas limit, so unoptimized >24KB bytecode deploys directly without
   // spending 4-5x CPU optimizing large contracts inside WASM solc.
-  if (!cacheHit) {
+  if (!cacheHit&&compilerGroups.size===1) {
     try {
       if (fs.existsSync('/compile-cache-out.json')) {
         const minimalContracts = {};
         for (const [fName, fileEntry] of Object.entries(compiled.contracts || {})) {
           const outFile = {};
           for (const [cName, cEntry] of Object.entries(fileEntry || {})) {
-            if (cEntry?.evm?.bytecode?.object && Array.isArray(cEntry?.abi)) {
-              outFile[cName] = { abi: cEntry.abi, evm: { bytecode: { object: cEntry.evm.bytecode.object } } };
+            if (cEntry?.evm?.bytecode?.object && cEntry?.evm?.bytecode?.linkReferences && Array.isArray(cEntry?.abi)) {
+              outFile[cName] = { abi: cEntry.abi, evm: { bytecode: {
+                object: cEntry.evm.bytecode.object,
+                linkReferences: cEntry.evm.bytecode.linkReferences
+              } } };
             }
           }
           if (Object.keys(outFile).length) minimalContracts[fName] = outFile;
@@ -249,7 +279,19 @@ contract TomeyERC1155ProbeHarness is ERC1155Upgradeable {
         file:spec.file,selector:spec.function,sourceSha256,selectedFile,contractName,
         compilerVersion:solc.version(),cacheHit,evmVersion,
         constructorTypes:artifact.abi.find(x=>x.type==='constructor')?.inputs?.map(x=>x.type)||[],
-        bytecodeSha256:createHash('sha256').update(artifact.evm.bytecode.object).digest('hex')};
+        bytecodeSha256:createHash('sha256').update(artifact.evm.bytecode.object).digest('hex'),
+        // A compiler-authoritative ABI certificate for the exact selected
+        // contract and each acquired preparation deployment. Source AST-only
+        // guesses never substitute for the isolated compiler's real artifact.
+        abiSha256:fingerprint(artifact.abi),
+        preparationAbiSha256:Object.fromEntries(
+          (spec.sequence.preparation?.deployments||[]).map(item=>{
+            const acquired=compiled.contracts?.[item.file]?.[item.contract];
+            if(!Array.isArray(acquired?.abi))throw new Error(
+              'Compiler ABI missing for acquired dependency '+item.file+':'+item.contract);
+            return [item.id,fingerprint(acquired.abi)];
+          })
+        )};
       return await require('./solidity-sequence.cjs').runSequence(
         artifact,spec.sequence,transport,compiled.contracts||{},meta);
     }
@@ -264,6 +306,11 @@ contract TomeyERC1155ProbeHarness is ERC1155Upgradeable {
   } finally { await transport.disconnect(); }
 }
 (async () => {
+  if (spec.kind === 'javascript_property_batch') {
+    if (!/\.(?:js|mjs|cjs)$/.test(spec.file)) throw new Error('JavaScript source required');
+    output(JSON.stringify(await javascriptPropertyBatch()));
+    return;
+  }
   if (spec.kind === 'javascript_sequence') {
     if (!/\.(?:js|mjs|cjs)$/.test(spec.file)) throw new Error('JavaScript source required');
     output(JSON.stringify(await javascriptSequence()));
