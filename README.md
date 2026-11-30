@@ -168,14 +168,14 @@ To augment local Qwen with the Gemini API (including the free tier) while keepin
 GEMINI_API_KEY=your-gemini-api-key
 # Optional overrides (defaults shown):
 GEMINI_MODEL=gemini-4-hydrogen
-GEMINI_AUGMENT_MODE=fallback
+GEMINI_AUGMENT_MODE=stage
 GEMINI_AUGMENT_STAGES=ANALYZE,EXPERIMENT
 GEMINI_MAX_CALLS_PER_RUN=40
 GEMINI_FALLBACK_TO_OLLAMA=true
 ```
 
-- **`GEMINI_AUGMENT_MODE=fallback`** *(default)*: Local Qwen runs first; Gemini only steps in on the next turn when Qwen fails transport, returns malformed JSON, or gets rejected by the controller in an augmented stage (`ANALYZE`, `EXPERIMENT`).
-- **`GEMINI_AUGMENT_MODE=stage`**: Routes model turns in `GEMINI_AUGMENT_STAGES` directly to Gemini first, automatically falling back to local Qwen/Ollama with cooldown on HTTP `429` rate limits, quota exhaustion, or network errors.
+- **`GEMINI_AUGMENT_MODE=stage`** *(default — tandem mode)*: Gemini takes the lead on experiment construction and execution planning (`ANALYZE,EXPERIMENT`), while local Qwen handles `REVIEW`/`REPORT` and automatically takes over with cooldown if Gemini hits a free-tier `429` rate limit, quota cap, or network error.
+- **`GEMINI_AUGMENT_MODE=fallback`**: Local Qwen runs first on all stages; Gemini only steps in on the next turn when Qwen fails transport, returns malformed JSON, or gets rejected by the controller.
 - **`LOCAL_MODEL_ADAPTER=gemini`**: Uses Gemini for all model turns while still enforcing all controller schemas, stage locks, and isolated verifiers.
 - Set `GEMINI_AUGMENT_ENABLED=false` (or omit `GEMINI_API_KEY`) to run 100% on local Qwen/Ollama.
 

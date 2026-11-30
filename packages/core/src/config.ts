@@ -24,7 +24,7 @@ const configSchema = z.object({
   GEMINI_API_KEY: z.string().optional().default(""),
   GEMINI_MODEL: z.string().default("gemini-4-hydrogen"),
   GEMINI_AUGMENT_ENABLED: envBoolean.optional(),
-  GEMINI_AUGMENT_MODE: z.enum(["fallback", "stage"]).default("fallback"),
+  GEMINI_AUGMENT_MODE: z.enum(["fallback", "stage"]).default("stage"),
   GEMINI_AUGMENT_STAGES: z.string().default("ANALYZE,EXPERIMENT"),
   GEMINI_MAX_CALLS_PER_RUN: z.coerce.number().int().min(1).max(500).default(40),
   GEMINI_TIMEOUT_MS: z.coerce.number().int().min(5000).max(300000).default(90000),

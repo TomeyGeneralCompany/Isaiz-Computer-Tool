@@ -22,19 +22,28 @@ import { runEvidenceOnlyReview } from "../packages/security-solver/src/evidence-
   assert.equal(disabled.enabled, false, "Gemini must stay disabled when GEMINI_API_KEY is unset");
 
   const pluggedIn = resolveGeminiAugmentConfig({ GEMINI_API_KEY: "test-placeholder-key" });
-  assert.equal(pluggedIn.enabled, true, "Setting GEMINI_API_KEY must enable fallback augmentation by default");
+  assert.equal(pluggedIn.enabled, true, "Setting GEMINI_API_KEY must enable tandem stage augmentation by default");
   assert.equal(pluggedIn.model, "gemini-4-hydrogen");
-  assert.equal(pluggedIn.mode, "fallback");
+  assert.equal(pluggedIn.mode, "stage");
   assert.deepEqual([...pluggedIn.stages].sort(), ["ANALYZE", "EXPERIMENT"]);
   assert.equal(pluggedIn.maxCallsPerRun, 40);
   assert.equal(pluggedIn.fallbackToOllama, true);
 
-  // Fallback mode only triggers on escalation in matching stages
-  assert.equal(shouldUseGeminiForStage(pluggedIn, "ANALYZE", false), false);
-  assert.equal(shouldUseGeminiForStage(pluggedIn, "ANALYZE", true), true);
-  assert.equal(shouldUseGeminiForStage(pluggedIn, "EXPERIMENT", true), true);
+  // Default tandem mode: Gemini leads ANALYZE & EXPERIMENT; Qwen keeps READ & REVIEW
+  assert.equal(shouldUseGeminiForStage(pluggedIn, "ANALYZE", false), true);
+  assert.equal(shouldUseGeminiForStage(pluggedIn, "EXPERIMENT", false), true);
   assert.equal(shouldUseGeminiForStage(pluggedIn, "READ", true), false);
   assert.equal(shouldUseGeminiForStage(pluggedIn, "REVIEW", true), false);
+
+  // Explicit fallback mode only triggers on escalation in matching stages
+  const fallbackCfg = resolveGeminiAugmentConfig({
+    GEMINI_API_KEY: "test-placeholder-key",
+    GEMINI_AUGMENT_MODE: "fallback",
+  });
+  assert.equal(shouldUseGeminiForStage(fallbackCfg, "ANALYZE", false), false);
+  assert.equal(shouldUseGeminiForStage(fallbackCfg, "ANALYZE", true), true);
+  assert.equal(shouldUseGeminiForStage(fallbackCfg, "EXPERIMENT", true), true);
+  assert.equal(shouldUseGeminiForStage(fallbackCfg, "REVIEW", true), false);
 
   // Stage mode triggers directly in matching stages without waiting for Qwen failure
   const stageCfg = resolveGeminiAugmentConfig({
