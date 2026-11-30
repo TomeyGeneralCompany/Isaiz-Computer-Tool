@@ -32,6 +32,10 @@ jobs:
       AUTOHACK_SINGLE_BOUNTY_DIAGNOSTIC: '1'
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_THINKING_LEVEL: MEDIUM
+      GEMINI_MIN_INTERVAL_MS: '5000'
+      GEMINI_TIMEOUT_MS: '120000'
+      GEMINI_FALLBACK_MODEL: gemini-3.1-flash-lite
     steps:
       - uses: actions/checkout@v4
 

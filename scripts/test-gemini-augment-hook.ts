@@ -11,6 +11,9 @@ import {
   sanitizeGeminiJsonSchema,
   sanitizeGeminiErrorMessage,
   isGeminiFallbackableError,
+  parseGeminiRetryAfterMs,
+  computeGeminiCooldownMs,
+  postGeminiChat,
   setGeminiClientFactoryForTesting,
 } from "../packages/core/src/gemini-chat";
 import { runLocalAudit } from "../packages/security-solver/src/local-ollama-runner";
@@ -353,6 +356,46 @@ try {
     assert.equal(gemRevCalls, 1, "Attempt 2 of evidence-only review must escalate to Gemini when REVIEW is enabled");
     const revTranscript = await readFile(revLog, "utf8");
     assert.match(revTranscript, /\[GEMINI_AUGMENT_CALL\].*"stage":"REVIEW"/);
+  }
+
+  // Test E: calm defaults (MEDIUM thinking, 120s timeout, 5s min interval, 503 fallback to gemini-3.1-flash-lite, adaptive backoff)
+  {
+    const calmCfg = resolveGeminiAugmentConfig({ GEMINI_API_KEY: "test-placeholder-key" });
+    assert.equal(calmCfg.thinkingLevel, "MEDIUM");
+    assert.equal(calmCfg.timeoutMs, 120000);
+    assert.equal(calmCfg.minIntervalMs, 5000);
+    assert.equal(calmCfg.fallbackModel, "gemini-3.1-flash-lite");
+    assert.equal(parseGeminiRetryAfterMs("Please retry in 42s."), 42000);
+    assert.equal(computeGeminiCooldownMs({ isRateLimit: false }, 1), 20000);
+    assert.equal(computeGeminiCooldownMs({ isRateLimit: false }, 2), 40000);
+    assert.equal(computeGeminiCooldownMs({ isRateLimit: false }, 3), 80000);
+    assert.equal(computeGeminiCooldownMs({ isRateLimit: true, retryAfterMs: 90000 }, 1), 90000);
+    assert.equal(computeGeminiCooldownMs({ isRateLimit: true }, 2), 120000);
+
+    const attemptedModels: string[] = [];
+    const res = await postGeminiChat(
+      { messages: [{ role: "user", content: "Return JSON" }] },
+      new AbortController().signal,
+      {
+        config: calmCfg,
+        clientFactory: () => ({
+          models: {
+            async generateContent(params: Record<string, unknown>) {
+              attemptedModels.push(String(params.model));
+              if (params.model === "gemini-4-hydrogen") {
+                const err: any = new Error('{"error":{"code":503,"message":"This model is currently experiencing high demand."}}');
+                err.status = 503;
+                throw err;
+              }
+              return { text: '{"ok":true}' };
+            },
+          },
+        }),
+      },
+    );
+    assert.deepEqual(attemptedModels, ["gemini-4-hydrogen", "gemini-3.1-flash-lite"]);
+    assert.equal(res.model, "gemini-3.1-flash-lite");
+    assert.equal(res.message.content, '{"ok":true}');
   }
 
   console.log("GEMINI_CONTROLLER_AUGMENT_HOOK_TESTS_PASSED");

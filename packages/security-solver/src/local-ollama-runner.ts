@@ -1,6 +1,6 @@
 import {ControllerEvidenceArchive} from './controller-evidence-archive';
 import { postOllamaChat } from "../../core/src/ollama-chat";
-import { postGeminiChat, resolveGeminiAugmentConfig, shouldUseGeminiForStage, isGeminiFallbackableError } from "../../core/src/gemini-chat";
+import { computeGeminiCooldownMs, postGeminiChat, resolveGeminiAugmentConfig, shouldUseGeminiForStage, isGeminiFallbackableError } from "../../core/src/gemini-chat";
 import { postQwenAgentJson } from "./qwen-agent-transport";
 import {ControllerStageLock,type Outcome,type AnalysisCertificate} from './controller-stage-lock';
 import {modelProfile} from './model-profile';
@@ -267,6 +267,7 @@ export async function runLocalAudit(
   const geminiConfig=resolveGeminiAugmentConfig();
   if(adapter==="gemini" && !geminiConfig.apiKey)throw new Error("LOCAL_MODEL_ADAPTER=gemini requires GEMINI_API_KEY");
   let geminiAugmentCalls=0;
+  let geminiConsecutiveFailures=0;
   let geminiCooldownUntil=0;
   let geminiEscalationReason="";
   let geminiPermanentlyDisabled=false;
@@ -2924,14 +2925,15 @@ export async function runLocalAudit(
               ...(limits.numCtx === undefined ? {} : {num_ctx:settings.numCtx}),
               ...(limits.numThreads === undefined ? {} : {num_thread:settings.numThreads}), ...profile.options } };
           const tryGeminiAugment=async (reason:string,signal:AbortSignal,progressHandler:(progress:any)=>void)=>{
-            geminiAugmentCalls++;
-            const callNumber=geminiAugmentCalls;
+            const callNumber=geminiAugmentCalls+1;
             await appendFile(logFile,"[GEMINI_AUGMENT_CALL] "+JSON.stringify({
               turn:turn+1,stage:inferredStage,model:geminiConfig.model,
               mode:adapter==="gemini"?"adapter":geminiConfig.mode,
               reason,callNumber,maxCalls:geminiConfig.maxCallsPerRun})+"\n");
             try {
               const res=await postGeminiChat(request,signal,{config:geminiConfig,onProgress:progressHandler});
+              geminiAugmentCalls++;
+              geminiConsecutiveFailures=0;
               geminiEscalationReason="";
               return res;
             } catch(error) {
@@ -2945,11 +2947,13 @@ export async function runLocalAudit(
                   turn:turn+1,stage:inferredStage,model:geminiConfig.model,reason:info.reason})+"\n");
                 return null;
               }
-              const cooldownMs=info.isRateLimit ? 60_000 : 15_000;
+              geminiConsecutiveFailures++;
+              const cooldownMs=computeGeminiCooldownMs(info,geminiConsecutiveFailures);
               geminiCooldownUntil=Date.now()+cooldownMs;
               await appendFile(logFile,"[GEMINI_AUGMENT_FALLBACK] "+JSON.stringify({
                 turn:turn+1,stage:inferredStage,model:geminiConfig.model,
-                isRateLimit:info.isRateLimit,cooldownMs,reason:info.reason})+"\n");
+                isRateLimit:info.isRateLimit,isHighDemand:info.isHighDemand,
+                consecutiveFailures:geminiConsecutiveFailures,cooldownMs,reason:info.reason})+"\n");
               return null;
             }
           };
