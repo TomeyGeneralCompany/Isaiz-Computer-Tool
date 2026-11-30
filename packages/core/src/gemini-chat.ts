@@ -87,7 +87,7 @@ function createDefaultGeminiClient(apiKey: string, useVertexAI = false): GeminiG
 }
 
 function parseStages(raw: string | undefined): Set<GeminiAugmentStage> {
-  const text = (raw ?? "ANALYZE,EXPERIMENT").trim();
+  const text = (raw ?? "ANALYZE,EXPERIMENT,REVIEW").trim();
   if (!text || text.toUpperCase() === "NONE") return new Set();
   const out = new Set<GeminiAugmentStage>();
   for (const part of text.split(",")) {
@@ -123,9 +123,10 @@ function parseThinkingLevel(raw: string | undefined, model: string): ThinkingLev
  * local Qwen/Ollama runs identically to default behavior.
  *
  * When GEMINI_API_KEY is provided (and GEMINI_AUGMENT_ENABLED is not "false"),
- * augmentation defaults to mode="stage" (tandem: Gemini leads ANALYZE,EXPERIMENT;
- * local Qwen handles REVIEW/REPORT and takes over automatically on 429/budget) with
- * model="gemini-4-hydrogen" and bounded per-run call cap (default 40).
+ * augmentation defaults to mode="fallback" (Qwen-first: local Qwen handles every
+ * turn first, and Gemini steps in ONLY when Qwen struggles — rejected lead/experiment,
+ * malformed JSON, rejected review, or transport error) across ANALYZE,EXPERIMENT,REVIEW
+ * with model="gemini-4-hydrogen" (MEDIUM thinking), 5s pacing, and bounded per-run call cap (default 40).
  */
 export function resolveGeminiAugmentConfig(
   env: Record<string, string | undefined> = process.env,
@@ -139,7 +140,7 @@ export function resolveGeminiAugmentConfig(
     throw new Error(`Deprecated GEMINI_MODEL "${model}" is unsupported; use gemini-4-hydrogen or another active Gemini model`);
   }
 
-  const rawMode = (env.GEMINI_AUGMENT_MODE || "stage").trim().toLowerCase();
+  const rawMode = (env.GEMINI_AUGMENT_MODE || "fallback").trim().toLowerCase();
   if (rawMode !== "fallback" && rawMode !== "stage") {
     throw new Error(`GEMINI_AUGMENT_MODE must be "fallback" or "stage" (received "${rawMode}")`);
   }

@@ -3840,6 +3840,7 @@ export async function runLocalAudit(
         }
         if (!message.content?.trim()) {
           emptyFinals++;
+          if(turnProvider==="ollama")geminiEscalationReason="qwen_empty_final";
           if(workflow && emptyFinals>=2 && ++emptyFinalRecoveryCycles<=3) {
             // A typed-final retry failed. Resume actual investigation rather than
             // spend every subsequent turn on another forced empty conclusion.
@@ -4018,6 +4019,7 @@ export async function runLocalAudit(
             ? invalidReviewFinals + 1 : 0;
           invalidFinalFormats = /^(?:Your final (?:answer was not valid JSON|JSON does not match)|Return (?:only valid findings|the requested review) JSON)/.test(feedback)
             ? invalidFinalFormats + 1 : 0;
+          if(turnProvider==="ollama")geminiEscalationReason="qwen_final_rejected";
           // Fresh evidence may be needed, but a rejected final must not reset
           // the inspection checkpoint and reopen an unconditional read loop.
           // Retain read-action history: rejecting a final answer does not make prior pages new evidence.

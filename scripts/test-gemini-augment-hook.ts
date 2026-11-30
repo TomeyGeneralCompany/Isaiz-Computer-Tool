@@ -25,23 +25,27 @@ import { runEvidenceOnlyReview } from "../packages/security-solver/src/evidence-
   assert.equal(disabled.enabled, false, "Gemini must stay disabled when GEMINI_API_KEY is unset");
 
   const pluggedIn = resolveGeminiAugmentConfig({ GEMINI_API_KEY: "test-placeholder-key" });
-  assert.equal(pluggedIn.enabled, true, "Setting GEMINI_API_KEY must enable tandem stage augmentation by default");
+  assert.equal(pluggedIn.enabled, true, "Setting GEMINI_API_KEY must enable Qwen-first fallback augmentation by default");
   assert.equal(pluggedIn.model, "gemini-4-hydrogen");
-  assert.equal(pluggedIn.mode, "stage");
-  assert.deepEqual([...pluggedIn.stages].sort(), ["ANALYZE", "EXPERIMENT"]);
+  assert.equal(pluggedIn.mode, "fallback");
+  assert.deepEqual([...pluggedIn.stages].sort(), ["ANALYZE", "EXPERIMENT", "REVIEW"]);
   assert.equal(pluggedIn.maxCallsPerRun, 40);
   assert.equal(pluggedIn.fallbackToOllama, true);
 
-  // Default tandem mode: Gemini leads ANALYZE & EXPERIMENT; Qwen keeps READ & REVIEW
-  assert.equal(shouldUseGeminiForStage(pluggedIn, "ANALYZE", false), true);
-  assert.equal(shouldUseGeminiForStage(pluggedIn, "EXPERIMENT", false), true);
+  // Default Qwen-first fallback mode: Qwen runs first; Gemini steps in only when Qwen struggles
+  assert.equal(shouldUseGeminiForStage(pluggedIn, "ANALYZE", false), false);
+  assert.equal(shouldUseGeminiForStage(pluggedIn, "ANALYZE", true), true);
+  assert.equal(shouldUseGeminiForStage(pluggedIn, "EXPERIMENT", false), false);
+  assert.equal(shouldUseGeminiForStage(pluggedIn, "EXPERIMENT", true), true);
+  assert.equal(shouldUseGeminiForStage(pluggedIn, "REVIEW", false), false);
+  assert.equal(shouldUseGeminiForStage(pluggedIn, "REVIEW", true), true);
   assert.equal(shouldUseGeminiForStage(pluggedIn, "READ", true), false);
-  assert.equal(shouldUseGeminiForStage(pluggedIn, "REVIEW", true), false);
 
-  // Explicit fallback mode only triggers on escalation in matching stages
+  // Explicit stage subset restricts escalation to configured stages
   const fallbackCfg = resolveGeminiAugmentConfig({
     GEMINI_API_KEY: "test-placeholder-key",
     GEMINI_AUGMENT_MODE: "fallback",
+    GEMINI_AUGMENT_STAGES: "ANALYZE,EXPERIMENT",
   });
   assert.equal(shouldUseGeminiForStage(fallbackCfg, "ANALYZE", false), false);
   assert.equal(shouldUseGeminiForStage(fallbackCfg, "ANALYZE", true), true);
