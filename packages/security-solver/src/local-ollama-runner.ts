@@ -1451,7 +1451,9 @@ export async function runLocalAudit(
     }
     if(privilegedSolidityCandidates.size)await appendFile(logFile,'[CONTROLLER_SOLIDITY_ROLE_CANDIDATES] '+
       JSON.stringify([...privilegedSolidityCandidates].map(([path,r])=>({path,selector:r.selector,role:r.role})))+'\n');
-    const tracedCandidates=workflow && process.env.LOCAL_CONTROLLER_OWNED_ACTIONS!=='false'
+    // This environment switch disables automatic execution, not the
+    // source-backed hypothesis evidence used by the ANALYZE qualification gate.
+    const tracedCandidates=workflow
       ? await rankTracedSourceCandidates(root,limits.initialSourcePaths||[]) : [];
     hypothesisGateTracedCandidates=tracedCandidates;
     if(tracedCandidates.length)await appendFile(logFile,'[CONTROLLER_TRACED_SOURCE_CANDIDATES] '+
