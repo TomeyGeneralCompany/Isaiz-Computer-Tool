@@ -351,16 +351,8 @@ contract PlainVault {
       // schema enum are actionable. Select one current ID and locate its packet.
       const leadId=String(pendingLeadIds[0]);
       const packetText=payload.messages.map((m:any)=>String(m.content||'')).join('\n');
-      const escapedLeadId=leadId.replace(/[.*+?^${}()|[\]\\]/g,'\\      assert.ok(Array.isArray(payload.format?.properties?.leadId?.enum) && payload.format.properties.leadId.enum.length === 1,
-        "ANALYZE format must pin leadId to exact pending enum instead of 64-char regex");
-      // Earlier turns remain in the transcript, but their lead IDs are no longer actionable.
-      // Read the newest bounded packet so this fixture follows the controller's current enum.
-      const packetText=String(payload.messages?.at(-1)?.content||'');
-      const leadIdMatch=packetText.match(/"id":"([a-f0-9]{64})","path":"(source-[^"]+\.sol)","selector":"([^"]+)"/);
-      assert.ok(leadIdMatch,'A model action must be scoped to a source-hashed lead packet');
-      const [,leadId,leadPath,selector]=leadIdMatch;');
       const leadIdMatch=packetText.match(new RegExp(
-        '"id":"'+escapedLeadId+'","path":"(source-[^"]+\\.sol)","selector":"([^"]+)"'));
+        '"id":"'+leadId+'","path":"(source-[^"]+\\.sol)","selector":"([^"]+)"'));
       assert.ok(leadIdMatch,'A current model action must be scoped to a source-hashed lead packet');
       const [,leadPath,selector]=leadIdMatch;
       const method=selector.split('.').at(-1);
