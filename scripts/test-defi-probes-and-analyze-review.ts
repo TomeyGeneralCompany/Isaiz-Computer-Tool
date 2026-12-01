@@ -360,7 +360,7 @@ contract PlainVault {
       // Exercise one constructible, source-qualified model proposal. The other
       // immutable leads are deliberately deferred with an explicit disposition;
       // unsupported hypotheses must not be smuggled into EXPERIMENT.
-      if(method!=="deposit"){
+      if(method!=="transferOwnership"){
         res.end(JSON.stringify({message:{role:"assistant",content:JSON.stringify({
           action:"defer_lead",leadId,path:leadPath,query:selector,
           answer:"The acquired source does not provide a supported owner-guard experiment for this exact selector.",
@@ -382,7 +382,7 @@ contract PlainVault {
               constructorArgs: [],
               steps: [
                 { operation: "observe", function: "owner()", args: [] },
-                { operation: "send", function: method+"(uint256)", args: ["10"], sender: 1, expectRevert: true },
+                { operation: "send", function: method+"(address)", args: ["$account1"], sender: 1, expectRevert: true },
               ],
             },
           }),
@@ -456,7 +456,7 @@ contract PlainVault {
     await mkdir(join(repoDir, "contracts"), { recursive: true });
     await writeFile(
       join(repoDir, "contracts", "VaultA.sol"),
-      "pragma solidity 0.8.4;\ncontract VaultA {\n  address public owner;\n  constructor(){ owner = msg.sender; }\n  function deposit(uint256 a) external {require(msg.sender == owner, \"owner\");}\n  function withdraw(uint256 a) external {}\n  function customSwap(uint256 a) external {}\n}\n",
+      "pragma solidity 0.8.4;\ncontract VaultA {\n  address public owner;\n  constructor(){ owner = msg.sender; }\n  function deposit(uint256 a) external {require(msg.sender == owner, \"owner\");}\n  function transferOwnership(address newOwner) external {require(msg.sender == owner, \"owner\"); owner = newOwner;}\n  function withdraw(uint256 a) external {}\n  function customSwap(uint256 a) external {}\n}\n",
     );
     await writeFile(
       join(repoDir, "contracts", "VaultB.sol"),
