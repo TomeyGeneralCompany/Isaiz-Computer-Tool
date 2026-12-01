@@ -478,13 +478,14 @@ contract PlainVault {
         staticLeads: [
           { path: "source-1/contracts/VaultA.sol", line: 4, rule: "solidity-eth-transfer", message: "Check", severity: "WARNING" },
         ],
-        verifyPython: async (_path, fnName) =>
+        verifyPython: async (path, fnName) =>
           JSON.stringify({
             status: "behavior_not_observed",
             behavior_observed: false,
             kind: "solidity_sequence",
+            source_sha256: sha(await readFile(join(tmp, path), "utf8")),
             observations: { function: fnName, steps: [{ operation: "send", reverted: false, passed: true }] },
-            limitation: "Observation only.",
+            detail: "Source-bound conclusive negative fixture.",
           }),
         validateFinal: raw => {
           const parsed = JSON.parse(raw);
