@@ -471,9 +471,10 @@ try {
       // candidate while inspecting a Solidity-labelled fixture. Never
       // discard that evidence or invent a Solidity case just to match the
       // label of the test iteration.
-      const selectedSource=source.endsWith('.sol')?'source-1/render.cjs':'source-1/'+source;
-      const selectedCaller=selectedSource.endsWith('render.cjs')
-        ?'source-1/caller.js':'source-1/'+caller;
+      // The controller orders the Render.java observation first and
+      // requires the caller belonging to that exact recorded case.
+      const selectedSource='source-1/Render.java';
+      const selectedCaller='source-1/Caller.java';
       const citedCase=recordedCaseId(request.messages,selectedSource);
       const evidence=citedCase
         ? {findings:[{
