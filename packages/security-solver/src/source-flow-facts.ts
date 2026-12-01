@@ -33,7 +33,8 @@ export async function traceSourceCalls(repository:string,file:string,selector:st
       ?new RegExp('^\\s*(?:async\\s+)?def\\s+'+method+'\\s*\\(')
       :/\.(?:cjs|js|mjs)$/.test(currentFile)
         ?new RegExp('(?:\\b'+method+'\\s*\\(|\\bexports\\.'+method+
-          '\\s*=\\s*(?:async\\s+)?function\\b)')
+          '\\s*=\\s*(?:async\\s+)?function\\b|\\bexports\\.'+method+
+          '\\s*=\\s*(?:\\([^)]*\\)|[A-Za-z_$][\\w$]*)\\s*=>)')
         :new RegExp('\\b'+method+'\\s*\\(');
     const start=lines.findIndex(line=>declaration.test(line));
     if(start<0){unresolved.push('No source declaration for '+key);break;}
