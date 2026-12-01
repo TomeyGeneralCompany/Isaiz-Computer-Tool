@@ -13,6 +13,7 @@ import {constructSolidityExperiments,type ConstructionResult,type PreparedSecuri
 import type {SolidityProbeDeclaration} from './solidity-probe-inputs';
 import {privilegedRoleMutationCandidate} from './solidity-security-candidates';
 import {rankTracedSourceCandidates} from './controller-source-candidates';
+import {controllerCallerChain} from './source-flow-facts';
 import { InvestigationWorkflow } from "./investigation-workflow";
 import {guidedProbeAcrossSourceChain,guidedSourceProbe} from './source-guided-probes';
 import {controllerPolyglotPlan,controllerPolyglotPlans,canonicalControllerPolyglotIntent} from './controller-polyglot-plan';
@@ -4050,10 +4051,19 @@ export async function runLocalAudit(
           const observations=workflow?.snapshot().observations.filter(o=>o.status==='behavior_observed')||[];
           if(observations.length) {
             const observed=observations.at(-1)!;
-            const known=(limits.initialSourcePaths||[]).filter(p=>
+            const observedRepository=observed.path.match(/^(source-[0-9]+)\//)?.[1];
+            const resolvedCallers=observedRepository
+              ?await controllerCallerChain(root,observedRepository+'/',observed.path,
+                observed.function,limits.initialSourcePaths||[],
+                new Set(limits.initialSourcePaths||[]).size+1)
+              :[];
+            const fallbackKnown=(limits.initialSourcePaths||[]).filter(p=>
               p.startsWith('source-') && /\.(?:py|js|mjs|cjs|java|sol)$/.test(p) && p!==observed.path);
-            known.sort((a,b)=>Number(/(?:caller|handler|route|controller|entry|server)/i.test(b))-
+            fallbackKnown.sort((a,b)=>Number(/(?:caller|handler|route|controller|entry|server)/i.test(b))-
               Number(/(?:caller|handler|route|controller|entry|server)/i.test(a)));
+            // Recovery must stay attached to the exact reproduced function.
+            // Filename ranking is only a fallback when no import-resolved edge exists.
+            const known=[...new Set([...resolvedCallers.map(edge=>edge.path),...fallbackKnown])];
             if(repeatedRejectedConclusions>=2 && known.length && postProbeRecoveryReads<2) {
               const required=known[postProbeRecoveryReads%known.length];
               postProbeRecoveryReads++;
