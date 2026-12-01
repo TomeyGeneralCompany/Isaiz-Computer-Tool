@@ -338,7 +338,8 @@ contract PlainVault {
       return;
     }
 
-    if (enumActions.includes("discover_experiment")) {
+    if (enumActions.includes("discover_experiment") &&
+        Array.isArray(payload.format?.properties?.leadId?.enum)) {
       sawAnalyzeActionPrompt = true;
       const fmtJson = JSON.stringify(payload.format || {});
       assert.doesNotMatch(fmtJson, /"(?:minLength|maxLength|pattern)"/, "ANALYZE format must strip GBNF-exploding constraints");
