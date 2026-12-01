@@ -784,7 +784,7 @@ export async function runLocalAudit(
             (q.selector===plan.query||normalizeSelector(q.selector)===normalizeSelector(plan.query))&&
             (!q.recommendedProbeKind||q.recommendedProbeKind===plan.answer));
           if(!matching.length)continue;
-          const {record,q}=matching[0];
+          const {q}=matching[0];
           const lead=analysisProgressStore.candidates.find(candidate=>
             candidate.path===source.path&&candidate.sourceSha256===source.sha256);
           if(!lead)continue;
@@ -897,7 +897,7 @@ export async function runLocalAudit(
           !q.recommendedProbeKind||q.recommendedProbeKind===entry.plan.answer);
         const qualified=entry.plan.path.endsWith(".sol")
           ?entry.plan.answer==="solidity_sequence"&&matching.some(({record,q})=>{
-            if(q.status!=="supported")return false;
+            if(!record||q.status!=="supported")return false;
             const qualifiedLead=analysisProgressStore!.candidates.find(candidate=>
               candidate.path===entry.plan.path&&candidate.sourceSha256===record.sourceSha256);
             return !!qualifiedLead&&record.properties.some(property=>
