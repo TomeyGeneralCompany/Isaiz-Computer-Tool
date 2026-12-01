@@ -744,7 +744,10 @@ try {
           'generic Solidity setters must never be promoted to security findings');
       }
     }
-    assert.equal(result.findings.length,1);
+    if(result.findings.length===0 && result.auditRecord) {
+      console.error("[SOURCE_WORKFLOW_NO_FINDING_TRACE] "+await readFile(join(root,"data/logs",result.auditRecord),"utf8"));
+    }
+    assert.equal(result.findings.length,1,JSON.stringify({language,success:result.success,coverageDetail:result.coverageDetail,auditRecord:result.auditRecord}));
     assert.ok(result.coverageDetail && !result.coverageDetail.includes("1 failed probes") && !result.coverageDetail.includes("1 unsupported probes"),"invented probe should be stopped at declaration preflight");
     // Controller-owned probes can finish before the scripted model sees the
     // verifier observation. Read the persisted finding's tamper-evident case
