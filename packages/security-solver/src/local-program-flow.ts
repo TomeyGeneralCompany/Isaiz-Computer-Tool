@@ -1103,6 +1103,63 @@ Do not claim production testing, JavaScript execution, file access or other effe
             // until all 80 turns are exhausted.
             const recovered=recoverEmptyUnprobedFinal(proposed,session.completedProbes,session.blockedReason);
             if(recovered!==proposed)await appendFile(logFile,'[EMPTY_UNPROBED_FINAL_RECOVERED] Applying selected-source coverage gate\n');
+            // A provisional HTML finding may be assembled only when a recorded
+            // reflection is connected to one uniquely inspected request-to-HTML
+            // response caller. The independent reviewer remains authoritative.
+            if(recovered&&typeof recovered==='object'&&!Array.isArray(recovered)&&
+               Array.isArray((recovered as {findings?:unknown}).findings)&&
+               (recovered as {findings:any[]}).findings.length===0){
+              const observed=[...session.cases.entries()].filter(([,record])=>
+                record.spec.kind==='html_reflection'&&record.result.behavior_observed);
+              if(observed.length===1){
+                const [caseId,record]=observed[0];
+                const sites:{file:string;line:number;qualified:boolean;code:string}[]=[];
+                for(const path of new Set([...sourceHints,...eligiblePaths])){
+                  const sourceRepo=repos.find(r=>path.startsWith(
+                    relative(root,r.directory).split(sep).join('/')+'/'));
+                  if(!sourceRepo||sourceRepo.url!==record.repositoryUrl||!reads.has(path))continue;
+                  try{
+                    const code=await readFile(join(root,path),'utf8');
+                    const lines=code.split(/\r?\n/);
+                    for(let line=1;line<=lines.length;line++){
+                      if(!reads.sawLine(path,code,line)||
+                         !callerLineReferences(code,line,record.spec.function))continue;
+                      sites.push({file:path,line,
+                        qualified:qualifiedCallerLineReferences(code,line,record.spec.function),code});
+                    }
+                  }catch{}
+                }
+                const eligible=sites.filter(site=>{
+                  if(!site.qualified)return false;
+                  const lines=site.code.split(/\r?\n/);
+                  const before=lines.slice(0,site.line).join('\n');
+                  const after=lines.slice(site.line-1).join('\n');
+                  const requestInput=/\b(?:parse_qs|urlsplit|request|req|query|params?|args|body)\b/i.test(before);
+                  const htmlResponse=/content-type[\s\S]{0,120}text\/html|(?:wfile|response|res)\s*\.\s*(?:write|send|end)\s*\(/i.test(after);
+                  const encoder=/\b(?:html\.escape|escape_html|escapeHtml|sanitize(?:Html)?|bleach\.clean|htmlspecialchars|encodeForHTML|MarkupSafe)\b/i.test(site.code);
+                  return requestInput&&htmlResponse&&!encoder;
+                });
+                if(eligible.length===1){
+                  const site=eligible[0];
+                  const narrative=controllerReportNarrative({kind:record.spec.kind,
+                    selector:record.spec.function,file:record.spec.file,caseId,
+                    callerFile:site.file,callerLine:site.line,behaviorObserved:true});
+                  (recovered as {findings:any[]}).findings.push({
+                    caseId,severity:'medium',confidence:0.72,
+                    ratingReason:'The isolated verifier observed HTML reflection. One inspected caller passes request-derived input to that renderer and writes its result to an HTML response; no recognized contextual encoder appears in the inspected response path. Independent review must assess reportability.',
+                    title:narrative.title,impact:narrative.impact,
+                    callerFile:site.file,callerLine:site.line,reachability:'caller',
+                    falsification:narrative.falsification,
+                  });
+                  (recovered as {outcome?:string}).outcome='inspected';
+                  delete (recovered as {reason?:string}).reason;
+                  await appendFile(logFile,'[CONTROLLER_HTML_REFLECTION_CANDIDATE] '+
+                    JSON.stringify({caseId,file:record.spec.file,selector:record.spec.function,
+                      callerFile:site.file,callerLine:site.line,sourceSha256:record.sourceSha256})+'\n');
+                }
+              }
+            }
+            if(recovered!==proposed)await appendFile(logFile,'[EMPTY_UNPROBED_FINAL_RECOVERED] Applying selected-source coverage gate\n');
             // Report metadata belongs to the controller, not the language
             // model. For a real observed case, reconstruct a uniquely
             // inspected caller from verified source rather than trusting a
