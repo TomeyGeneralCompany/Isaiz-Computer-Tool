@@ -793,7 +793,7 @@ export async function runLocalAudit(
           repairAdded++;
           await appendFile(logFile,"[HYPOTHESIS_GATE_FALLBACK_REQUEUED] "+JSON.stringify({
             experimentId:id,leadId:lead.id,path:source.path,query:plan.query,
-            hypothesisId:q.hypothesisId,priorStatus:q.status,sourceSha256:source.sha256})+"\\n");
+            hypothesisId:q.hypothesisId,priorStatus:q.status,sourceSha256:source.sha256})+"\n");
         }
       }
     }
