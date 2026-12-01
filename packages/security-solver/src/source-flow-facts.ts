@@ -31,7 +31,11 @@ export async function traceSourceCalls(repository:string,file:string,selector:st
     if(!/^[A-Za-z_$][\w$]*$/.test(method)){unresolved.push('Invalid selector '+method);break;}
     const declaration=currentFile.endsWith('.py')
       ?new RegExp('^\\s*(?:async\\s+)?def\\s+'+method+'\\s*\\(')
-      :new RegExp('\\b'+method+'\\s*\\(');
+      :/\.(?:cjs|js|mjs)$/.test(currentFile)
+        ?new RegExp('(?:\\b'+method+'\\s*\\(|\\bexports\\.'+method+
+          '\\s*=\\s*(?:async\\s+)?function\\b|\\bexports\\.'+method+
+          '\\s*=\\s*(?:\\([^)]*\\)|[A-Za-z_$][\\w$]*)\\s*=>)')
+        :new RegExp('\\b'+method+'\\s*\\(');
     const start=lines.findIndex(line=>declaration.test(line));
     if(start<0){unresolved.push('No source declaration for '+key);break;}
     const boundary=currentFile.endsWith('.py')?

@@ -43,6 +43,8 @@ export async function rankTracedSourceCandidates(
     }else {
       for(const m of source.matchAll(/\bexports\.([A-Za-z_$][\w$]*)\s*=\s*function\s*(?:[A-Za-z_$][\w$]*)?\s*\(\s*[A-Za-z_$][\w$]*\s*\)/g))
         selectors.push(m[1]);
+      for(const m of source.matchAll(/\bexports\.([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:[A-Za-z_$][\w$]*|\(\s*[A-Za-z_$][\w$]*\s*\))\s*=>/g))
+        selectors.push(m[1]);
       for(const m of source.matchAll(/\bexport\s+(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(\s*[A-Za-z_$][\w$]*\s*\)/g))
         selectors.push(m[1]);
       // CommonJS shorthand exports are ordinary public entry points, too:
@@ -66,8 +68,9 @@ export async function rankTracedSourceCandidates(
         const implementation=trace.facts.map(f=>f.source).join('\n');
         // Require an actual source-traced HTML result. Sanitizers in any
         // inspected hop defeat this particular unsanitized-reflection hint.
+        const returnsHtml=/\breturn\b/.test(implementation)||/=>\s*[\x22'\x60]/.test(implementation);
         if(!/<p(?:\s|>)/i.test(implementation)||!/<\/p\s*>/i.test(implementation) ||
-           !/\breturn\b/.test(implementation))continue;
+           !returnsHtml)continue;
         if(/\b(?:escape|escapeHtml|htmlspecialchars|sanitize|DOMPurify)\s*\(|\.replace\s*\(/i.test(implementation))continue;
         const chain=[...new Set(trace.facts.map(f=>f.path))];
         const score=10+chain.length*4+

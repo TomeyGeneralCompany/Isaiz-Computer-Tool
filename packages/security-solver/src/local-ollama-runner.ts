@@ -13,6 +13,7 @@ import {constructSolidityExperiments,type ConstructionResult,type PreparedSecuri
 import type {SolidityProbeDeclaration} from './solidity-probe-inputs';
 import {privilegedRoleMutationCandidate} from './solidity-security-candidates';
 import {rankTracedSourceCandidates} from './controller-source-candidates';
+import {controllerCallerChain} from './source-flow-facts';
 import { InvestigationWorkflow } from "./investigation-workflow";
 import {guidedProbeAcrossSourceChain,guidedSourceProbe} from './source-guided-probes';
 import {controllerPolyglotPlan,controllerPolyglotPlans,canonicalControllerPolyglotIntent} from './controller-polyglot-plan';
@@ -35,6 +36,7 @@ import {homedir} from "node:os";
 import {fileURLToPath} from "node:url";
 import {parse as parseSolidity} from '@solidity-parser/parser';
 import {AnalysisProgressStore,type CandidateCoverage} from "./deterministic/analysis-progress-store";
+import {qualifyHypothesisSet} from "./deterministic/analysis-review-driver";
 import type {FixtureSearchCheckpoint} from "./deterministic/fixture-dependency-planner";
 import {sourceRepairRoutes} from "./deterministic/typed-repair-routes";
 import {repairAttemptIdentity} from "./deterministic/repair-attempt-identity";
@@ -335,6 +337,9 @@ export async function runLocalAudit(
   let analyzeModelPending=false;
   let analyzeTurnsRemaining=0;
   const analyzeApprovedIds=new Set<string>();
+  const analyzeExperimentLeadIds=new Map<string,string>();
+  const analyzePreparedExperiments=new Map<string,PreparedSecurityExperiment>();
+  const rejectedAnalyzeProposals=new Map<string,number>();
   type AnalysisPacket={id:string;path:string;selector:string;sourceEvidence:string;sourceSha256:string;sourceCommit:string;sourceExcerpt:string;excerptStart:number;truncated:boolean};
   const analysisPackets=new Map<string,AnalysisPacket>();
   const deterministicEscalationCache:EscalationCache=new Map();
@@ -404,6 +409,7 @@ export async function runLocalAudit(
       throw new Error("ANALYSIS_BATCH_CONTROLLER_NOT_READY");
     const batch=analysisProgressStore.nextBatch(analysisBatchSize,analysisPerFileCap);
     if(!batch.length)return 0;
+    let modelEligible=0;
     for(const cand of batch){
       stageLock.registerAnalysisLead({
         id:cand.id,sourceCommit:cand.sourceCommit,sourceSha256:cand.sourceSha256,
@@ -415,25 +421,58 @@ export async function runLocalAudit(
         sourceEvidence:cand.sourceEvidence,sourceExcerpt:cand.sourceExcerpt,
         excerptStart:cand.excerptStart,truncated:cand.truncated,
       });
+      const result=analysisResults.get(cand.id);
+      const qualifications=result?.hypothesisQualifications||[];
+      const supported=qualifications.some(q=>q.status==="supported");
+      const persistedQualifications=qualifications.length?qualifications:[{
+        hypothesisId:cand.id,status:"deferred" as const,
+        reason:"No deterministic source-qualified hypothesis supports this lead.",
+        sourceWitnesses:[],
+      }];
+      analysisProgressStore.recordHypothesisQualifications(cand.id,persistedQualifications);
       await appendFile(logFile,"[ANALYSIS_LEAD_SELECTED] "+JSON.stringify({
         id:cand.id,path:cand.path,selector:cand.selector,
         sourceCommit:cand.sourceCommit,sourceSha256:cand.sourceSha256,
         sourceEvidence:cand.sourceEvidence,priority:cand.priority,
         staticLeadIds:cand.staticLeadIds,selectionReasons:cand.selectionReasons,
         batch:analysisProgressStore.processedBatches+1,
-      })+"\n");
+      })+"\\n");
+      if(!supported){
+        const reason=qualifications.length
+          ?qualifications.map(q=>q.reason).filter(Boolean).slice(0,4).join("; ")
+          :"No deterministic source-qualified hypothesis supports this lead.";
+        const hypothesis=qualifications.find(q=>q.statement)?.statement||
+          "No source-qualified supported hypothesis";
+        stageLock.recordLeadAssessment(cand.id,{kind:"assessed",
+          sourceEvidence:[cand.sourceEvidence.slice(0,300)],
+          hypothesis,disposition:"defer",
+          reason:("Hypothesis gate deferred lead before model proposal: "+reason).slice(0,680),
+        },"controller");
+        await appendFile(logFile,"[ANALYSIS_UNQUALIFIED_LEAD_PRUNED] "+JSON.stringify({
+          leadId:cand.id,path:cand.path,selector:cand.selector,
+          qualifications:qualifications.map(q=>({hypothesisId:q.hypothesisId,status:q.status,reason:q.reason})),
+          reason,
+        })+"\\n");
+        continue;
+      }
+      modelEligible++;
     }
-    analyzeModelPending=true;
-    analyzeTurnsRemaining=Math.max(analysisTurnBudget,batch.length+6);
-    analysisInventoryMeta.admittedCount+=batch.length;
+    analyzeModelPending=modelEligible>0;
+    if(!modelEligible){
+      await analysisProgressStore.save();
+      if(analysisProgressStore.remaining>0)return admitNextAnalysisBatch();
+      return 0;
+    }
+    analyzeTurnsRemaining=Math.max(analysisTurnBudget,modelEligible+6);
+    analysisInventoryMeta.admittedCount+=modelEligible;
     analysisInventoryMeta.queuedRemaining=analysisProgressStore.remaining;
     await analysisProgressStore.save();
     await appendFile(logFile,"[ANALYSIS_BATCH_STARTED] "+JSON.stringify({
-      batch:analysisProgressStore.processedBatches+1,
-      admitted:batch.length,queuedRemaining:analysisProgressStore.remaining,
+      batch:analysisProgressStore.processedBatches,
+      admitted:modelEligible,queuedRemaining:analysisProgressStore.remaining,
       turnsAvailable:analyzeTurnsRemaining,
-    })+"\n");
-    return batch.length;
+    })+"\\n");
+    return modelEligible;
   };
   // Reusable source-bound repair pass: never closes a lead without verifier evidence.
   const repairOutstandingLeadExperiments=async(phase:"initial"|"post-experiment"):Promise<number>=>{
@@ -498,8 +537,20 @@ export async function runLocalAudit(
         repairBlocked++;
         continue;
       }
-      const leadHypotheses=analysisResults.get(lead.id)?.decision.matchedHypotheses||
+      let leadHypotheses=analysisResults.get(lead.id)?.decision.matchedHypotheses||
         hypothesesForLead(lead.path,lead.selector,lead.sourceEvidence);
+      const savedQualifications=record.hypothesisQualifications||[];
+      const revisitDeferred=phase==="post-experiment"&&stageLock.outcomeCounts.observed===0;
+      if(savedQualifications.length){
+        const byId=new Map(savedQualifications.map(q=>[q.hypothesisId,q]));
+        leadHypotheses=leadHypotheses.filter(h=>{
+          const q=byId.get(h.id);
+          if(!q)return false;
+          return q.status==="supported"||
+            (revisitDeferred&&(q.status==="unsupported"||q.status==="deferred"));
+        });
+        if(!leadHypotheses.length)continue;
+      }
       const constructFixtureSlice=(checkpoint?:FixtureSearchCheckpoint)=>constructSolidityExperiments({
           repositoryCommit:lead.sourceCommit,targetPath:lead.path,
           targetSelector:lead.selector,sources:deterministicSourceSnapshots,
@@ -756,6 +807,36 @@ export async function runLocalAudit(
         repairBlocked++;
       }
     }
+    if(phase==="post-experiment"&&stageLock.outcomeCounts.observed===0){
+      const normalizeSelector=(value:string)=>value.split(".").at(-1)||value;
+      const saved=[...analysisProgressStore.records.values()].flatMap(record=>
+        (record.hypothesisQualifications||[]).map(q=>({record,q})));
+      for(const source of deterministicSourceSnapshots.filter(snapshot=>
+        /\\.(?:py|java|js|mjs|cjs)$/.test(snapshot.path))){
+        for(const plan of controllerPolyglotPlans(source.path,source.content)){
+          const id=JSON.stringify([plan.path,plan.query,plan.answer]);
+          if(stagedPlans.some(entry=>entry.id===id)||stagedAttempted.has(id))continue;
+          const matching=saved.filter(({record,q})=>
+            record.sourceSha256===source.sha256&&q.file===source.path&&
+            typeof q.selector==="string"&&q.status!=="contradicted"&&(q.status==="unsupported"||q.status==="deferred")&&
+            (q.selector===plan.query||normalizeSelector(q.selector)===normalizeSelector(plan.query))&&
+            (!q.recommendedProbeKind||q.recommendedProbeKind===plan.answer));
+          if(!matching.length)continue;
+          const {q}=matching[0];
+          const lead=analysisProgressStore.candidates.find(candidate=>
+            candidate.path===source.path&&candidate.sourceSha256===source.sha256);
+          if(!lead)continue;
+          const planWitnesses=q.sourceWitnesses.length?q.sourceWitnesses:[
+            "controller_source_plan:"+source.path+":"+source.sha256+":"+plan.query];
+          stageLock.registerRepairedExperiment(id,lead.id,source.sha256,planWitnesses);
+          stagedPlans.push({id,plan});
+          repairAdded++;
+          await appendFile(logFile,"[HYPOTHESIS_GATE_FALLBACK_REQUEUED] "+JSON.stringify({
+            experimentId:id,leadId:lead.id,path:source.path,query:plan.query,
+            hypothesisId:q.hypothesisId,priorStatus:q.status,sourceSha256:source.sha256})+"\n");
+        }
+      }
+    }
     await analysisProgressStore.save();
     await appendFile(logFile,"[EXPERIMENT_REPAIR_RECONCILIATION] "+JSON.stringify({
       strategy:strategyBase,phase,examined:sourceRepairBatch.length,added:repairAdded,blocked:repairBlocked,
@@ -822,37 +903,91 @@ export async function runLocalAudit(
         stillUnresolved:analysisProgressStore.experimentCertificate.unresolvedIds.length})+"\n");
     return verified;
   };
+  let hypothesisGateTracedCandidates:Awaited<ReturnType<typeof rankTracedSourceCandidates>>=[];
+  let controllerIndexedSourceSnapshots:SourceSnapshot[]=[];
   const closeAnalysis=async(status:'complete'|'partial',reason='')=>{
     if(!stageLock||stageLock.currentStage!=='ANALYZE')return;
     if(!analysisProgressStore)throw new Error("ANALYSIS_PROGRESS_STORE_MISSING");
-    // An exhausted turn budget or missing analytical evidence is a suspended
-    // investigation, never a successful REPORT with abandoned candidates.
-    if(status!=="complete"){
-      await analysisProgressStore.save();
-      if(adapter==="deterministic"){
-        await appendFile(logFile,"[ANALYSIS_SUSPENDED] "+JSON.stringify({
-          reason,pendingIds:stageLock.analysisProgress.pendingIds,
-          remainingInventory:analysisProgressStore.remaining,
-        })+"\n");
-        throw new Error("ANALYSIS_INCOMPLETE_SUSPENDED: "+reason);
+    const pruneUnqualifiedHypothesisPlans=async()=>{
+      if(!stageLock||!analysisProgressStore||stageLock.currentStage!=="ANALYZE")
+        throw new Error("HYPOTHESIS_QUALIFICATION_STAGE_REQUIRED");
+      const allQualifications=[...analysisProgressStore.records.values()]
+        .flatMap(record=>(record.hypothesisQualifications||[]).map(q=>({record,q})));
+      const normalizeSelector=(value:string)=>value.split(".").at(-1)||value;
+      for(const entry of [...stagedPlans]){
+        const source=deterministicSourceSnapshots.find(snapshot=>snapshot.path===entry.plan.path)||
+          controllerIndexedSourceSnapshots.find(snapshot=>snapshot.path===entry.plan.path);
+        const leadHypotheses=source?hypothesesForLead(entry.plan.path,entry.plan.query):[];
+        const sourceQualifications=source&&deterministicProgramGraph
+          ?qualifyHypothesisSet({graph:deterministicProgramGraph,
+            sources:deterministicSourceSnapshots,hypotheses:leadHypotheses,candidates:[]})
+          :[];
+        const lead=analysisProgressStore.candidates.find(candidate=>
+          candidate.path===entry.plan.path&&candidate.sourceSha256===source?.sha256&&
+          (candidate.selector===entry.plan.query||
+            normalizeSelector(candidate.selector)===normalizeSelector(entry.plan.query)));
+        if(lead&&sourceQualifications.length)
+          analysisProgressStore.recordHypothesisQualifications(lead.id,sourceQualifications);
+        const candidates=[
+          ...allQualifications,
+          ...sourceQualifications.map(q=>({record:lead?
+            analysisProgressStore!.records.get(lead.id):undefined,q})),
+        ].filter(({q})=>q.file===entry.plan.path&&typeof q.selector==="string"&&
+          (q.selector===entry.plan.query||normalizeSelector(q.selector)===normalizeSelector(entry.plan.query)));
+        const matching=candidates.filter(({q})=>
+          !q.recommendedProbeKind||q.recommendedProbeKind===entry.plan.answer);
+        // A controller's own import-resolved source trace is a separate
+        // hypothesis source. It may qualify an exact non-Solidity probe when
+        // the analysis queue contains no hypothesis for that target; it never
+        // overrides an unsupported, deferred, or contradicted queue result.
+        const tracedSourcePlan=matching.length===0&&source&&
+          !entry.plan.path.endsWith(".sol")&&
+          /^[a-f0-9]{64}$/.test(source.sha256)&&source.content.length>0
+            ?hypothesisGateTracedCandidates.find(candidate=>
+              candidate.path===entry.plan.path&&candidate.selector===entry.plan.query&&
+              candidate.kind===entry.plan.answer)
+            :undefined;
+        const controllerSourceQualified=!!tracedSourcePlan;
+        if(controllerSourceQualified)await appendFile(logFile,
+          "[HYPOTHESIS_GATE_CONTROLLER_SOURCE_QUALIFIED] "+JSON.stringify({
+            path:entry.plan.path,selector:entry.plan.query,probeKind:entry.plan.answer,
+            sourceSha256:source!.sha256,sourceWitness:tracedSourcePlan!.hypothesis,
+            analysisQueueHypotheses:0})+"\\n");
+        const qualified=entry.plan.path.endsWith(".sol")
+          ?entry.plan.answer==="solidity_sequence"&&matching.some(({record,q})=>{
+            if(!record||q.status!=="supported")return false;
+            const qualifiedLead=analysisProgressStore!.candidates.find(candidate=>
+              candidate.path===entry.plan.path&&candidate.sourceSha256===record.sourceSha256);
+            return !!qualifiedLead&&record.properties.some(property=>
+              property.id===q.hypothesisId&&property.experimentIds.includes(entry.id)&&
+              ["test_constructed","test_completed"].includes(property.state)&&
+              property.sourceWitnesses.some(w=>w.includes(qualifiedLead.sourceSha256)));
+          })
+          :controllerSourceQualified||matching.some(({q})=>q.status==="supported"&&q.language!=="solidity");
+        if(qualified)continue;
+        stageLock.pruneUnqualifiedExperiment(entry.id,
+          "no unique source-witnessed supported hypothesis qualifies this experiment plan");
+        stagedPlans.splice(stagedPlans.indexOf(entry),1);
+        await appendFile(logFile,"[HYPOTHESIS_GATE_PLAN_PRUNED] "+JSON.stringify({
+          experimentId:entry.id,path:entry.plan.path,query:entry.plan.query,
+          reason:"unqualified_or_outside_analysis_inventory",
+          matchingHypotheses:matching.map(({q})=>({id:q.hypothesisId,status:q.status}))})+"\n");
       }
-      await repairOutstandingLeadExperiments("initial");
-      limits.onCandidateCoverage?.(analysisProgressStore.counts);
-      const partialCert=stageLock.analysisClosureCertificate("partial",reason||"model_analysis_partial");
-      stageLock.completeAnalysis("partial",reason||"model_analysis_partial");
+    };
+    const noUnassessedPlanInventory=stageLock.coverage.allComplete&&
+      stageLock.analysisProgress.pendingIds.length===0&&
+      analysisProgressStore.remaining===0&&stagedPlans.length===0;
+    // No plan crosses the hypothesis gate from a partial analysis inventory.
+    // A truly empty, fully read inventory is a valid no-finding result.
+    if(status!=="complete"&&!noUnassessedPlanInventory){
+      await analysisProgressStore.save();
+      const partialCert=stageLock.analysisClosureCertificate("partial",reason||"analysis_incomplete");
       limits.onAnalysisCertificate?.(partialCert);
-      analyzeModelPending=false;analyzeTurnsRemaining=0;
-      await appendFile(logFile,"[ANALYSIS_COMPLETE] "+JSON.stringify({
-        ...partialCert,batchCoverage:"partial",inventoryCoverage:"partial",
-        inventoryTotal:analysisProgressStore.records.size,
-        admittedCount:analysisProgressStore.assessed,
-        queuedRemaining:analysisProgressStore.remaining,
-        blockedCount:analysisInventoryMeta.blockedCount,
-        candidates:stageLock.candidateCount,modelAdded:analyzeApprovedIds.size,
-        processedBatches:analysisProgressStore.processedBatches,
-      })+"\n");
-      await appendFile(logFile,"[STAGE_UNLOCK] ANALYZE -> EXPERIMENT\n");
-      return;
+      await appendFile(logFile,"[ANALYSIS_SUSPENDED] "+JSON.stringify({
+        reason:reason||"analysis_incomplete",pendingIds:partialCert.pendingIds,
+        remainingInventory:analysisProgressStore.remaining,
+        stagedPlans:stagedPlans.length})+"\n");
+      throw new Error("ANALYSIS_INCOMPLETE_SUSPENDED: "+(reason||"analysis_incomplete"));
     }
     if(adapter==="deterministic")stageLock.completeAnalysisBatch();
     for(const lead of stageLock.analysisLeads){
@@ -860,9 +995,23 @@ export async function runLocalAudit(
       if(!record||record.lifecycle==="queued")continue;
       if(["analysis_exhausted","dependencies_pending","experiment_pending","experiment_completed","blocked"].includes(record.lifecycle))continue;
       const detail=analysisResults.get(lead.id);
+      // Accepted model proposals are controller-constructed from the same
+      // immutable source hypothesis inventory. Preserve that binding in the
+      // durable progress store instead of treating model-driven analysis as
+      // missing merely because it did not run the deterministic turn driver.
+      const modelConstructed=stagedPlans
+        .filter(entry=>analyzeExperimentLeadIds.get(entry.id)===lead.id)
+        .map(entry=>analyzePreparedExperiments.get(entry.id))
+        .filter((entry):entry is PreparedSecurityExperiment=>!!entry);
       // Candidate experiment identity must match the actual stage-owned queue,
       // not the offline planner's separate SHA identifier.
-      const constructed=detail?.experimentCandidates||[];
+      const constructed=[...(detail?.experimentCandidates||[]),...modelConstructed];
+      // The verifier identifies an executable probe by its target and
+      // transaction sequence; hypothesis wording is metadata.
+      const sameExecutablePlan=(candidate:{path:string;selector:string;sequence?:unknown},
+        entry:{plan:{path:string;query:string;sequence?:unknown}})=>
+        candidate.path===entry.plan.path && candidate.selector===entry.plan.query &&
+        JSON.stringify(candidate.sequence)===JSON.stringify(entry.plan.sequence);
       // Some source-grounded plans are admitted during READ before detailed
       // ANALYZE property construction. They still belong to the exact immutable
       // lead selector; never orphan successful EVM proof merely because the
@@ -870,9 +1019,7 @@ export async function runLocalAudit(
       const scheduled=stagedPlans.filter(entry=>
         entry.plan.path===lead.path && entry.plan.query===lead.selector);
       const missing=constructed.filter(candidate=>!scheduled.some(entry=>
-        candidate.path===entry.plan.path && candidate.selector===entry.plan.query &&
-        candidate.hypothesis===entry.plan.hypothesis &&
-        JSON.stringify(candidate.sequence)===JSON.stringify(entry.plan.sequence)));
+        sameExecutablePlan(candidate,entry)));
       const inventoryEntry=analysisProgressStore.candidates.find(x=>x.id===lead.id);
       const highRiskPending=!!inventoryEntry?.selectionReasons.some(x=>
         x.startsWith("financial_entrypoint")||x.startsWith("shared_state_coupling"));
@@ -882,9 +1029,7 @@ export async function runLocalAudit(
         highRiskPending||!reason.startsWith("UNKNOWN_ASSERTION(no_supported_property)"));
       const propertyObligations=new Map<string,{id:string;experimentIds:string[];sourceWitnesses:string[]}>();
       for(const entry of scheduled){
-        const candidate=constructed.find(candidate=>candidate.path===entry.plan.path&&
-          candidate.selector===entry.plan.query&&candidate.hypothesis===entry.plan.hypothesis&&
-          JSON.stringify(candidate.sequence)===JSON.stringify(entry.plan.sequence));
+        const candidate=constructed.find(candidate=>sameExecutablePlan(candidate,entry));
         const witnesses=candidate?.witnesses.map(w=>
           [w.path,w.sourceSha256,w.start,w.end,w.symbol].join(':'))||[];
         if(!witnesses.length||!witnesses.some(x=>x.includes(lead.sourceSha256))||
@@ -901,7 +1046,7 @@ export async function runLocalAudit(
         lead.id,
         detail?.decision.matchedHypotheses.map(x=>x.id)||[],
         [...unresolvedAssessment,
-          ...(!detail?['analysis_result_missing']:[]),
+          ...(!detail&&modelConstructed.length===0?['analysis_result_missing']:[]),
           ...(detail?.constructionFeasibility.skippedReason==='missing_declarations'
             ?['source_abi_declarations_missing']:[]),
           ...missing.map(x=>'constructed_but_not_scheduled:'+x.id)],
@@ -912,48 +1057,42 @@ export async function runLocalAudit(
           experimentIds:[...new Set(obligation.experimentIds)],
           sourceWitnesses:[...new Set(obligation.sourceWitnesses)]})),
       );
+      analysisProgressStore.recordHypothesisQualifications(lead.id,
+        detail?.hypothesisQualifications||[]);
+      if(detail?.hypothesisQualifications.length){
+        await appendFile(logFile,"[HYPOTHESIS_QUALIFICATION_GATE] "+JSON.stringify({
+          leadId:lead.id,path:lead.path,sourceSha256:lead.sourceSha256,
+          results:detail.hypothesisQualifications.map(q=>({id:q.hypothesisId,status:q.status,reason:q.reason}))})+"\n");
+      }
       analysisProgressStore.markTerminalAssessment(lead.id,
         lead.state.kind==="assessed" ? lead.state.reason : undefined);
     }
     analysisProgressStore.processedBatches++;
     analysisInventoryMeta.queuedRemaining=analysisProgressStore.remaining;
     await analysisProgressStore.save();
-    // Update the human-readable inventory artifact after every batch. The
-    // initial snapshot alone would misleadingly report zero processed forever.
-    const inventorySnapshot={
-      totalCandidates:analysisProgressStore.records.size,
-      admittedCount:analysisProgressStore.assessed,
-      queuedCount:analysisProgressStore.remaining,
-      blockedCount:analysisInventoryMeta.blockedCount,
-      processedBatches:analysisProgressStore.processedBatches,
-      candidates:analysisProgressStore.candidates.map(({sourceExcerpt:_excerpt,...candidate})=>({
-        ...candidate,lifecycle:analysisProgressStore!.records.get(candidate.id)?.lifecycle,
-      })),
-    };
-    const inventoryDestination=logFile+".analysis-candidates.json";
-    const inventoryTemporary=inventoryDestination+"."+process.pid+".tmp";
-    await writeFile(inventoryTemporary,JSON.stringify(inventorySnapshot,null,2),{mode:0o600});
-    await rename(inventoryTemporary,inventoryDestination);
-    await appendFile(logFile,"[ANALYSIS_BATCH_COMPLETE] "+JSON.stringify({
-      batch:analysisProgressStore.processedBatches,
-      resolved:analysisProgressStore.assessed,
-      inventoryTotal:analysisProgressStore.records.size,
-      queuedRemaining:analysisProgressStore.remaining,
-    })+"\n");
-    if(adapter==="deterministic" && analysisProgressStore.remaining>0){
-      const admitted=await admitNextAnalysisBatch();
-      if(admitted===0)throw new Error("ANALYSIS_INVENTORY_STALLED: queued candidates could not be admitted");
-      return;
+    const emptyAnalyzedInventory=stageLock.coverage.allComplete&&
+      stageLock.analysisProgress.pendingIds.length===0&&
+      analysisProgressStore.remaining===0&&stagedPlans.length===0;
+    const effectiveStatus=emptyAnalyzedInventory?"complete":
+      status==="complete"&&adapter!=="deterministic"&&
+      (analysisProgressStore.remaining>0||stageLock.analysisProgress.pendingIds.length>0)
+      ?"partial":status;
+    const effectiveReason=effectiveStatus==="partial"
+      ?(reason||"bounded_model_analysis_batch"):reason;
+    if(effectiveStatus!=="complete"){
+      await analysisProgressStore.save();
+      const partialCert=stageLock.analysisClosureCertificate("partial",effectiveReason);
+      limits.onAnalysisCertificate?.(partialCert);
+      await appendFile(logFile,"[ANALYSIS_SUSPENDED] "+JSON.stringify({
+        reason:effectiveReason,pendingIds:partialCert.pendingIds,
+        remainingInventory:analysisProgressStore.remaining,stagedPlans:stagedPlans.length})+"\n");
+      throw new Error("ANALYSIS_INCOMPLETE_SUSPENDED: "+effectiveReason);
     }
-    // A completed analytical inventory does not mean construction has been
-    // exhausted. Give every pending property a source-only full-graph repair
-    // attempt, without repeating an identical failed strategy across resumes.
+    await pruneUnqualifiedHypothesisPlans();
     await repairOutstandingLeadExperiments("initial");
     if(adapter==="deterministic")stageLock.assertAnalysisInventoryExhausted();
     limits.onCandidateCoverage?.(analysisProgressStore.counts);
     await appendFile(logFile,"[ANALYSIS_PROPERTY_PENDING] "+JSON.stringify(analysisProgressStore.counts)+"\n");
-    const effectiveStatus=status==="complete"&&adapter!=="deterministic"&&(analysisProgressStore.remaining>0||stageLock.analysisProgress.pendingIds.length>0)?"partial":status;
-    const effectiveReason=effectiveStatus==="partial"?(reason||"bounded_model_analysis_batch"):reason;
     if(effectiveStatus==="complete"&&stageLock.analysisProgress.pendingIds.length===0){
       try{stageLock.completeAnalysisBatch();}catch{}
     }
@@ -1322,10 +1461,12 @@ export async function runLocalAudit(
       const indexedPaths=[...new Set(limits.initialSourcePaths||[])].filter(path=>
         /^source-[0-9]+\/.+\.(?:sol|java|py|js|mjs|cjs)$/.test(path));
       const inventory=[];
+      controllerIndexedSourceSnapshots=[];
       for(const path of indexedPaths){
         const content=await readFile(await safePath(path),'utf8');
-        inventory.push({path,characters:content.length,
-          sha256:createHash('sha256').update(content).digest('hex')});
+        const sha256=createHash('sha256').update(content).digest('hex');
+        inventory.push({path,characters:content.length,sha256});
+        controllerIndexedSourceSnapshots.push({path,content,sha256});
       }
       stageLock.completeIndex(inventory);
       if(stageLock.auditPolicyRequired)
@@ -1356,8 +1497,11 @@ export async function runLocalAudit(
     }
     if(privilegedSolidityCandidates.size)await appendFile(logFile,'[CONTROLLER_SOLIDITY_ROLE_CANDIDATES] '+
       JSON.stringify([...privilegedSolidityCandidates].map(([path,r])=>({path,selector:r.selector,role:r.role})))+'\n');
-    const tracedCandidates=workflow && process.env.LOCAL_CONTROLLER_OWNED_ACTIONS!=='false'
+    // This environment switch disables automatic execution, not the
+    // source-backed hypothesis evidence used by the ANALYZE qualification gate.
+    const tracedCandidates=workflow
       ? await rankTracedSourceCandidates(root,limits.initialSourcePaths||[]) : [];
+    hypothesisGateTracedCandidates=tracedCandidates;
     if(tracedCandidates.length)await appendFile(logFile,'[CONTROLLER_TRACED_SOURCE_CANDIDATES] '+
       JSON.stringify(tracedCandidates.slice(0,8).map(c=>({path:c.path,selector:c.selector,score:c.score,chain:c.chain})))+'\n');
     // Source locations have already been selected from an authorized workspace.
@@ -2052,24 +2196,13 @@ export async function runLocalAudit(
           })+'\n');
           const unresolvedSummary=JSON.stringify(disposition.unresolvedIds.map(id=>({
             id,reasons:disposition.pendingReasons[id]||[]}))).slice(0,1400);
-          if(adapter==="deterministic"){
-            throw new Error('EXPERIMENT_INCOMPLETE_SUSPENDED: '+
-              disposition.conclusive+' experimentally verified, '+
-              disposition.sourceUnavailable+' source-unavailable, '+
-              disposition.unresolvedIds.length+' explicitly unresolved; pending='+unresolvedSummary+
-              '; checkpoint '+analysisProgressStore.path);
-          }
-          limits.onCandidateCoverage?.(analysisProgressStore.counts);
-          stageLock.completeExperiments();
-          limits.onExperimentLedger?.({selected:stageLock.candidateCount,
-            resolved:stageLock.completedCount,outcomes:stageLock.outcomeCounts});
-          await appendFile(logFile,'[EXPERIMENT_COMPLETE] '+
-            JSON.stringify({resolved:stageLock.completedCount,outcomes:stageLock.outcomeCounts,
-              unresolvedInventory:disposition.unresolvedIds.length})+"\n");
-          await appendFile(logFile,'[STAGE_UNLOCK] EXPERIMENT -> REVIEW\n');
-          continue;
+          throw new Error('EXPERIMENT_INCOMPLETE_SUSPENDED: '+
+            disposition.conclusive+' experimentally verified, '+
+            disposition.sourceUnavailable+' source-unavailable, '+
+            disposition.unresolvedIds.length+' unresolved; pending='+unresolvedSummary+
+            '; checkpoint '+analysisProgressStore.path);
         }
-        stageLock.completeExperiments(adapter==="deterministic"?certificate:undefined);
+        stageLock.completeExperiments(certificate);
         limits.onExperimentLedger?.({selected:stageLock.candidateCount,
           resolved:stageLock.completedCount,outcomes:stageLock.outcomeCounts});
         await appendFile(logFile,'[EXPERIMENT_COMPLETE] '+
@@ -2495,6 +2628,17 @@ export async function runLocalAudit(
         ? controllerOwnedNextAction(constraints,workflow.snapshot().pending)
         : structured && workflow && process.env.LOCAL_CONTROLLER_OWNED_ACTIONS!=='false'
           ? controllerOwnedNextAction(constraints,workflow.snapshot().pending) : null;
+      // ANALYZE proposals must belong to the active immutable analysis lead.
+      // The generic controller shortcut can otherwise schedule a different
+      // source function and produce evidence that does not discharge the queue.
+      if(stageLock?.currentStage==='ANALYZE' && controllerAction &&
+         ['plan_probe','discover_experiment','verify_source'].includes(controllerAction.action)){
+        await appendFile(logFile,'[ANALYSIS_QUEUE_BYPASS_BLOCKED] '+JSON.stringify({
+          action:controllerAction.action,path:controllerAction.path,query:controllerAction.query,
+          pendingLeadId:nextAnalysisPacket()?.id,
+        })+'\n');
+        controllerAction=null;
+      }
       if(stageLock?.currentStage==='READ' && controllerAction?.action==='read_file'){
         const firstUnread=controllerAction.path==='audit-policy.txt'
           ?stageLock.auditPolicyNextOffset
@@ -3060,6 +3204,9 @@ export async function runLocalAudit(
             existingExperimentIds.add(JSON.stringify([
               entry.plan.path,entry.plan.query,entry.plan.hypothesis,entry.plan.sequence,
             ]));
+            existingExperimentIds.add(JSON.stringify([
+              entry.plan.path,entry.plan.query,entry.plan.sequence,
+            ]));
           }
           const activeRepoCommit=activePacket?.sourceCommit ||
             (activePacket?.path ? sourceRevision(activePacket.path) || '' : '');
@@ -3504,36 +3651,69 @@ export async function runLocalAudit(
               else if(!parsedSeq.data.steps.some(step=>step.operation==='call'||(step.operation==='send'&&step.expectRevert===true)))
                 acceptError='Security experiment requires a source-derived call assertion or expected revert, not only exploratory observations.';
               else {
-                const plan={action:'plan_probe' as const,path:action.path,query:action.query,
-                  answer:'solidity_sequence',
-                  hypothesis:action.hypothesis!.slice(0,600),
-                  sequence:parsedSeq.data};
-                // Distinct property/sequence pairs are separate experiments,
-                // even when they exercise the same source-declared function.
-                const modelFingerprint=createHash('sha256').update(
-                  JSON.stringify([plan.hypothesis,parsedSeq.data])).digest('hex');
-                acceptedId=JSON.stringify([action.path,action.query,'solidity_sequence',modelFingerprint]);
-                const duplicate=stagedPlans.some(entry=>entry.id===acceptedId ||
-                  (entry.plan.path===action.path && entry.plan.query===action.query &&
-                   entry.plan.answer==='solidity_sequence' &&
-                   entry.plan.hypothesis===plan.hypothesis &&
-                   JSON.stringify(entry.plan.sequence)===JSON.stringify(parsedSeq.data)));
-                if(duplicate) {
-                  acceptError='Identical experiment already queued; propose a distinct source-backed hypothesis/sequence. No new experiment was registered.';
+                const sourceHypotheses=hypothesesForLead(action.path,action.query,
+                  proposedLead!.sourceEvidence);
+                const qualifications=deterministicProgramGraph
+                  ?qualifyHypothesisSet({graph:deterministicProgramGraph,
+                    sources:deterministicSourceSnapshots,
+                    hypotheses:sourceHypotheses,candidates:[]})
+                  :[];
+                const supportedIds=new Set(qualifications
+                  .filter(q=>q.status==='supported'&&
+                    (!q.recommendedProbeKind||q.recommendedProbeKind==='solidity_sequence'))
+                  .map(q=>q.hypothesisId));
+                const supported=sourceHypotheses.filter(h=>supportedIds.has(h.id)&&
+                  (!h.recommendedProbeKind||h.recommendedProbeKind==='solidity_sequence'));
+                const construction=supported.length?constructSolidityExperiments({
+                  repositoryCommit:proposedLead!.sourceCommit,
+                  targetPath:action.path,targetSelector:action.query,
+                  sources:deterministicSourceSnapshots,declarations:menu,
+                  staticLeads:limits.staticLeads||[],hypotheses:supported,
+                }):null;
+                const prepared=construction
+                  ?(construction.ok?construction.experiments[0]:
+                    construction.partialExperiments?.[0])
+                  :undefined;
+                if(!prepared){
+                  acceptError='No source-qualified constructible hypothesis supports this model experiment.';
                 } else {
-                  stageLock.discover(acceptedId);
-                  stagedPlans.push({id:acceptedId,plan});
-                  analyzeApprovedIds.add(acceptedId);
-                  stageLock.recordLeadAssessment(proposedLead!.id,{kind:'assessed',
-                    sourceEvidence:[proposedLead!.sourceEvidence],
-                    hypothesis:plan.hypothesis,disposition:'test',
-                    reason:'Accepted distinct source-derived assertion and schema-valid local experiment'},'model');
-                  // Accepted source-bound experiments replenish the batch
-                  // window; only malformed or rejected work consumes it.
-                  analyzeTurnsRemaining++;
-                  await appendFile(logFile,'[ANALYSIS_MODEL_EXPERIMENT_ADDED] '+JSON.stringify({
-                    leadId:proposedLead!.id,experimentId:acceptedId,path:action.path,
-                     selector:action.query,remainingTurns:analyzeTurnsRemaining})+'\n');
+                  // The model selects the lead; the controller owns the exact
+                  // source-witnessed property, setup, and executable sequence.
+                  const plan={action:'plan_probe' as const,path:prepared.path,
+                    query:prepared.selector,answer:'solidity_sequence',
+                    hypothesis:prepared.securityProperty,sequence:prepared.sequence};
+                  const modelFingerprint=createHash('sha256').update(
+                    JSON.stringify([prepared.hypothesisId,plan.hypothesis,plan.sequence]))
+                    .digest('hex');
+                  acceptedId=JSON.stringify([plan.path,plan.query,
+                    'solidity_sequence',modelFingerprint]);
+                  const duplicate=stagedPlans.some(entry=>entry.id===acceptedId ||
+                    (entry.plan.path===plan.path && entry.plan.query===plan.query &&
+                     entry.plan.answer==='solidity_sequence' &&
+                     JSON.stringify(entry.plan.sequence)===JSON.stringify(plan.sequence)));
+                  if(duplicate) {
+                    acceptError='Identical executable experiment already queued; a different hypothesis label does not create a new transaction sequence. Use its observation or propose a genuinely distinct source-backed sequence. No new experiment was registered.';
+                  } else {
+                    stageLock.discover(acceptedId);
+                    stagedPlans.push({id:acceptedId,plan});
+                    analyzeApprovedIds.add(acceptedId);
+                    analyzeExperimentLeadIds.set(acceptedId,proposedLead!.id);
+                    analyzePreparedExperiments.set(acceptedId,{...prepared,id:acceptedId});
+                    analysisProgressStore!.recordHypothesisQualifications(
+                      proposedLead!.id,qualifications);
+                    stageLock.recordLeadAssessment(proposedLead!.id,{kind:'assessed',
+                      sourceEvidence:[proposedLead!.sourceEvidence],
+                      hypothesis:plan.hypothesis,disposition:'test',
+                      reason:'Accepted controller-constructed source-qualified local experiment'},'model');
+                    // Accepted source-bound experiments replenish the batch
+                    // window; only malformed or rejected work consumes it.
+                    analyzeTurnsRemaining++;
+                    await appendFile(logFile,'[ANALYSIS_MODEL_EXPERIMENT_ADDED] '+
+                      JSON.stringify({leadId:proposedLead!.id,experimentId:acceptedId,
+                        path:plan.path,selector:plan.query,
+                        hypothesisId:prepared.hypothesisId,
+                        remainingTurns:analyzeTurnsRemaining})+'\n');
+                  }
                 }
               }
             } catch(error) {
@@ -3541,12 +3721,36 @@ export async function runLocalAudit(
             }
           }
           if(acceptError && turnProvider==="ollama")geminiEscalationReason="qwen_experiment_rejected";
-          if(acceptError)await appendFile(logFile,'[ANALYSIS_EXPERIMENT_REJECTED] '+
-            JSON.stringify({path:action.path,selector:action.query,error:acceptError,
-              remainingTurns:analyzeTurnsRemaining})+'\n');
-          messages.push({role:'user',content:acceptError
-            ? 'discover_experiment rejected: '+acceptError+'. '+analysisPacketPrompt()
-            : 'Accepted discover_experiment ('+action.query+'). Remaining ANALYZE turns: '+analyzeTurnsRemaining+'. '+analysisPacketPrompt()});
+          let deferredRepeatedRejection=false;
+          if(acceptError){
+            await appendFile(logFile,'[ANALYSIS_EXPERIMENT_REJECTED] '+
+              JSON.stringify({path:action.path,selector:action.query,error:acceptError,
+                remainingTurns:analyzeTurnsRemaining})+'\\n');
+            if(proposedLead){
+              const rejectionKey=JSON.stringify([proposedLead.id,acceptError]);
+              const rejectionCount=(rejectedAnalyzeProposals.get(rejectionKey)||0)+1;
+              rejectedAnalyzeProposals.set(rejectionKey,rejectionCount);
+              const pending=stageLock.analysisLeads.find(lead=>lead.id===proposedLead.id)?.state.kind==='pending';
+              if(rejectionCount>=2&&pending){
+                stageLock.recordLeadAssessment(proposedLead.id,{kind:'assessed',
+                  sourceEvidence:[proposedLead.sourceEvidence],
+                  hypothesis:action.hypothesis?.trim()||'No source-qualified constructible hypothesis',
+                  disposition:'defer',
+                  reason:'Repeated identical experiment proposal was rejected: '+acceptError.slice(0,420)},'model');
+                analyzeTurnsRemaining++;
+                deferredRepeatedRejection=true;
+                await appendFile(logFile,'[ANALYSIS_MODEL_LEAD_DEFERRED_AFTER_REJECTIONS] '+
+                  JSON.stringify({leadId:proposedLead.id,path:action.path,selector:action.query,
+                    rejectionCount,reason:acceptError.slice(0,420),
+                    remainingTurns:analyzeTurnsRemaining})+'\\n');
+              }
+            }
+          }
+          messages.push({role:'user',content:deferredRepeatedRejection
+            ? 'This lead was deferred after the same source-qualified experiment was rejected twice. Continue with the next pending lead; do not repeat that proposal. '+analysisPacketPrompt()
+            : acceptError
+              ? 'discover_experiment rejected: '+acceptError+'. '+analysisPacketPrompt()
+              : 'Accepted discover_experiment ('+action.query+'). Remaining ANALYZE turns: '+analyzeTurnsRemaining+'. '+analysisPacketPrompt()});
           if(analyzeTurnsRemaining<=0)
             await closeAnalysis(stageLock.analysisProgress.pendingIds.length?'partial':'complete',
               stageLock.analysisProgress.pendingIds.length?'analysis_turn_budget_exhausted':'');
@@ -3939,10 +4143,19 @@ export async function runLocalAudit(
           const observations=workflow?.snapshot().observations.filter(o=>o.status==='behavior_observed')||[];
           if(observations.length) {
             const observed=observations.at(-1)!;
-            const known=(limits.initialSourcePaths||[]).filter(p=>
+            const observedRepository=observed.path.match(/^(source-[0-9]+)\//)?.[1];
+            const resolvedCallers=observedRepository
+              ?await controllerCallerChain(root,observedRepository+'/',observed.path,
+                observed.function,limits.initialSourcePaths||[],
+                new Set(limits.initialSourcePaths||[]).size+1)
+              :[];
+            const fallbackKnown=(limits.initialSourcePaths||[]).filter(p=>
               p.startsWith('source-') && /\.(?:py|js|mjs|cjs|java|sol)$/.test(p) && p!==observed.path);
-            known.sort((a,b)=>Number(/(?:caller|handler|route|controller|entry|server)/i.test(b))-
+            fallbackKnown.sort((a,b)=>Number(/(?:caller|handler|route|controller|entry|server)/i.test(b))-
               Number(/(?:caller|handler|route|controller|entry|server)/i.test(a)));
+            // Recovery must stay attached to the exact reproduced function.
+            // Filename ranking is only a fallback when no import-resolved edge exists.
+            const known=[...new Set([...resolvedCallers.map(edge=>edge.path),...fallbackKnown])];
             if(repeatedRejectedConclusions>=2 && known.length && postProbeRecoveryReads<2) {
               const required=known[postProbeRecoveryReads%known.length];
               postProbeRecoveryReads++;

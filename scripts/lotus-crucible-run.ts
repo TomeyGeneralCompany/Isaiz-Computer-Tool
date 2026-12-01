@@ -79,7 +79,18 @@ export function createOwnedFixtureAcquirer(fixture:string){
   return async (url:string,destination:string,options:{signal?:AbortSignal})=>{
     options.signal?.throwIfAborted();
     if(url!==sourceUrl)throw Error('Gauntlet rejected an unexpected source URL: '+url);
-    await cp(fixture,destination,{recursive:true,errorOnExist:true,force:false});
+    for(let attempt=0;;attempt++){
+      try {
+        await cp(fixture,destination,{recursive:true,errorOnExist:true,force:false});
+        break;
+      } catch(error) {
+        if((error as NodeJS.ErrnoException).code!=='ENOENT'||attempt>=2)throw error;
+        // Git maintenance locks can disappear while fs.cp enumerates them.
+        // Remove the partial destination and retry the exact same revision.
+        await rm(destination,{recursive:true,force:true});
+        await new Promise(resolve=>setTimeout(resolve,25));
+      }
+    }
     const actual=execFileSync('git',['-c','core.hooksPath=/dev/null','rev-parse','HEAD'],{
       cwd:destination,encoding:'utf8',timeout:10000}).trim();
     const expected=execFileSync('git',['-c','core.hooksPath=/dev/null','rev-parse','HEAD'],{

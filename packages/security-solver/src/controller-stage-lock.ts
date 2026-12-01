@@ -117,6 +117,14 @@ export class ControllerStageLock {
    if(this.finalized||!id)throw new Error('DISCOVERY_CLOSED');
    if(!this.candidates.has(id))this.candidates.set(id,null);
  }
+ /** Only the controller may remove an unqualified plan, and only before
+  * EXPERIMENT. This is a pruning operation, never an experiment outcome. */
+ pruneUnqualifiedExperiment(id:string,reason:string){
+   if(this.stage!=='ANALYZE'||!id||!reason.trim()||
+     !this.candidates.has(id)||this.candidates.get(id)!==null)
+     throw new Error('UNQUALIFIED_EXPERIMENT_PRUNE_FORBIDDEN: '+id);
+   this.candidates.delete(id);this.reviews.delete(id);
+ }
  /** An EXPERIMENT-stage repair may only append a fresh source-witnessed
   * candidate for a lead in the immutable, fully analyzed source inventory.
   * Existing candidates, read coverage, and independent completion gates stay

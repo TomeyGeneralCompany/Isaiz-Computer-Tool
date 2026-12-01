@@ -38,8 +38,15 @@ export interface LeadExperimentCertificate {
   unavailabilityEvidenceDigest:string; unresolvedIds:string[]; explicitlyUnresolvedIds:string[];
   pendingReasons:Record<string,string[]>; evidenceCount:number;
 }
+export interface PersistedHypothesisQualification {
+  hypothesisId:string;status:"supported"|"unsupported"|"contradicted"|"deferred";
+  reason:string;sourceWitnesses:string[];
+  file?:string;selector?:string;language?:string;category?:string;statement?:string;
+  recommendedProbeKind?:string;
+}
 export interface CandidateProgress {
   id:string; sourceCommit:string; sourceSha256:string;
+  hypothesisQualifications?:PersistedHypothesisQualification[];
   lifecycle:CandidateLifecycle; attempts:number;
   properties:CandidatePropertyProgress[];
   experimentIds:string[]; lastError?:string;
@@ -60,7 +67,7 @@ export interface CandidateCoverage {
 }
 
 export interface AnalysisProgressSnapshot {
-  version:1|2|3|4|5|6; inventoryFingerprint:string;
+  version:1|2|3|4|5|6|7; inventoryFingerprint:string;
   /** Explicitly version the source-property interpreter, independently of the acquired program SHA. */
   analysisEngineRevision?:string;
   candidateIds:string[]; records:CandidateProgress[];
@@ -96,7 +103,7 @@ export class AnalysisProgressStore {
     const parsed=JSON.parse(raw) as AnalysisProgressSnapshot;
     // V1 snapshots contain valid source identities but lack the V2 terminality contract.
     // Preserve their candidate lifecycles and upgrade the schema on the next save.
-    if(![1,2,3,4,5,6].includes(parsed.version)||parsed.inventoryFingerprint!==store.inventoryFingerprint||
+    if(![1,2,3,4,5,6,7].includes(parsed.version)||parsed.inventoryFingerprint!==store.inventoryFingerprint||
        JSON.stringify([...parsed.candidateIds].sort())!==JSON.stringify([...store.records.keys()].sort()))
       throw new Error("ANALYSIS_CHECKPOINT_SOURCE_MISMATCH: source inventory or revision changed");
     if(!Array.isArray(parsed.records)||parsed.records.length!==candidates.length||
@@ -434,6 +441,30 @@ export class AnalysisProgressStore {
       record.properties.some(p=>p.state==="prerequisites_pending")?"dependencies_pending":
       record.experimentIds.length?"experiment_pending":"dependencies_pending";
   }
+  recordHypothesisQualifications(id:string,qualifications:readonly PersistedHypothesisQualification[]):void {
+    const record=this.records.get(id);
+    if(!record)throw new Error("HYPOTHESIS_QUALIFICATION_LEAD_NOT_FOUND: "+id);
+    const valid=new Set(["supported","unsupported","contradicted","deferred"]);
+    for(const q of qualifications){
+      if(!q.hypothesisId||!q.reason.trim()||!valid.has(q.status)||
+        q.sourceWitnesses.some(w=>!w.includes(record.sourceSha256)))
+        throw new Error("HYPOTHESIS_QUALIFICATION_EVIDENCE_INVALID: "+q.hypothesisId);
+    }
+    const prior=new Map((record.hypothesisQualifications||[]).map(q=>[q.hypothesisId,q]));
+    for(const q of qualifications)prior.set(q.hypothesisId,{...q,sourceWitnesses:[...q.sourceWitnesses]});
+    record.hypothesisQualifications=[...prior.values()];
+    for(const q of qualifications)if(q.status==="unsupported"||q.status==="contradicted"||q.status==="deferred"){
+      const state=q.status==="deferred"?"prerequisites_pending":q.status;
+      const priorProperty=record.properties.find(p=>p.id===q.hypothesisId);
+      if(!priorProperty)record.properties.push({id:q.hypothesisId,state,
+        sourceWitnesses:[...q.sourceWitnesses],unresolvedPrerequisites:q.status==="deferred"?[q.reason]:[],experimentIds:[]});
+      else if(!priorProperty.experimentIds.length){priorProperty.state=state;
+        priorProperty.sourceWitnesses=[...new Set([...priorProperty.sourceWitnesses,...q.sourceWitnesses])];
+        if(q.status==="deferred"&&!priorProperty.unresolvedPrerequisites.includes(q.reason))priorProperty.unresolvedPrerequisites.push(q.reason);}
+    }
+    if(qualifications.some(q=>q.status!=="supported")&&!this.isConclusive(record))
+      record.lifecycle="dependencies_pending";
+  }
   markTerminalAssessment(id:string,reason?:string){
     const record=this.records.get(id);
     if(!record||record.lifecycle==="queued")throw new Error("ANALYSIS_CANDIDATE_NOT_PROCESSED: "+id);
@@ -680,7 +711,7 @@ export class AnalysisProgressStore {
     return eligible.slice(0,max);
   }
   async save():Promise<void>{
-    const state:AnalysisProgressSnapshot={version:6,analysisEngineRevision:this.analysisEngineRevision,
+    const state:AnalysisProgressSnapshot={version:7,analysisEngineRevision:this.analysisEngineRevision,
       inventoryFingerprint:this.inventoryFingerprint,
       candidateIds:[...this.records.keys()],records:[...this.records.values()],
       processedBatches:this.processedBatches,completedExperimentIds:[...this.completedExperimentIds]};

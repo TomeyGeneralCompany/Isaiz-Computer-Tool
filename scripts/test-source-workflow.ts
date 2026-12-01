@@ -360,7 +360,7 @@ try {
   await writeFile(join(fixture,"Render.sol"),'pragma solidity ^0.8.20; contract Render { function render(string memory x) public pure returns(string memory) { return string.concat("<p>",x,"</p>"); }}');
   await writeFile(join(fixture,"Store.sol"),'pragma solidity ^0.8.20; contract Store { uint256 public value; constructor(uint256 initial) {value=initial;} function set(uint256 x) external {value=x;} }');
   await writeFile(join(fixture,"StoreCaller.sol"),'store.set(input);');
-  await writeFile(join(fixture,"caller.js"),'renderer.render(input);');
+  await writeFile(join(fixture,"caller.js"),"const renderer = require('./render.cjs');\nrenderer.render(input);");
   await writeFile(join(fixture,"Caller.sol"),'renderer.render(input);');
   for(let i=0;i<35;i++)await writeFile(join(fixture,"incompatible_"+String(i).padStart(3,"0")+"_"+"x".repeat(100)+".sol"),"pragma solidity 0.6.0; contract Old {} ");
   execFileSync("git",["init","-q",fixture]);
@@ -471,9 +471,10 @@ try {
       // candidate while inspecting a Solidity-labelled fixture. Never
       // discard that evidence or invent a Solidity case just to match the
       // label of the test iteration.
-      const selectedSource=source.endsWith('.sol')?'source-1/render.cjs':'source-1/'+source;
-      const selectedCaller=selectedSource.endsWith('render.cjs')
-        ?'source-1/caller.js':'source-1/'+caller;
+      // The controller orders the Render.java observation first and
+      // requires the caller belonging to that exact recorded case.
+      const selectedSource='source-1/Render.java';
+      const selectedCaller='source-1/Caller.java';
       const citedCase=recordedCaseId(request.messages,selectedSource);
       const evidence=citedCase
         ? {findings:[{
@@ -744,7 +745,10 @@ try {
           'generic Solidity setters must never be promoted to security findings');
       }
     }
-    assert.equal(result.findings.length,1);
+    if(result.findings.length===0 && result.auditRecord) {
+      console.error("[SOURCE_WORKFLOW_NO_FINDING_TRACE] "+await readFile(join(root,"data/logs",result.auditRecord),"utf8"));
+    }
+    assert.equal(result.findings.length,1,JSON.stringify({language,success:result.success,coverageDetail:result.coverageDetail,auditRecord:result.auditRecord}));
     assert.ok(result.coverageDetail && !result.coverageDetail.includes("1 failed probes") && !result.coverageDetail.includes("1 unsupported probes"),"invented probe should be stopped at declaration preflight");
     // Controller-owned probes can finish before the scripted model sees the
     // verifier observation. Read the persisted finding's tamper-evident case

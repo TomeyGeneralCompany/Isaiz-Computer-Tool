@@ -338,18 +338,36 @@ contract PlainVault {
       return;
     }
 
-    if (enumActions.includes("discover_experiment")) {
+    if (enumActions.includes("discover_experiment") &&
+        Array.isArray(payload.format?.properties?.leadId?.enum)) {
       sawAnalyzeActionPrompt = true;
       const fmtJson = JSON.stringify(payload.format || {});
       assert.doesNotMatch(fmtJson, /"(?:minLength|maxLength|pattern)"/, "ANALYZE format must strip GBNF-exploding constraints");
       assert.equal(payload.format?.properties?.result, undefined, "ANALYZE format must omit final result schema");
-      assert.ok(Array.isArray(payload.format?.properties?.leadId?.enum) && payload.format.properties.leadId.enum.length === 1,
-        "ANALYZE format must pin leadId to exact pending enum instead of 64-char regex");
+      const pendingLeadIds=payload.format?.properties?.leadId?.enum;
+      assert.ok(Array.isArray(pendingLeadIds) && pendingLeadIds.length >= 1 &&
+        pendingLeadIds.every((id:any)=>/^[a-f0-9]{64}$/.test(id)),
+        "ANALYZE format must pin leadId to the exact pending enum instead of a 64-char regex");
+      // Earlier turns remain in the transcript, but only IDs in the current
+      // schema enum are actionable. Select one current ID and locate its packet.
+      const leadId=String(pendingLeadIds[0]);
       const packetText=payload.messages.map((m:any)=>String(m.content||'')).join('\n');
-      const leadIdMatch=packetText.match(/"id":"([a-f0-9]{64})","path":"(source-[^"]+\.sol)","selector":"([^"]+)"/);
-      assert.ok(leadIdMatch,'A model action must be scoped to a source-hashed lead packet');
-      const [,leadId,leadPath,selector]=leadIdMatch;
+      const leadIdMatch=packetText.match(new RegExp(
+        '"id":"'+leadId+'","path":"(source-[^"]+\\.sol)","selector":"([^"]+)"'));
+      assert.ok(leadIdMatch,'A current model action must be scoped to a source-hashed lead packet');
+      const [,leadPath,selector]=leadIdMatch;
       const method=selector.split('.').at(-1);
+      // Exercise one constructible, source-qualified model proposal. The other
+      // immutable leads are deliberately deferred with an explicit disposition;
+      // unsupported hypotheses must not be smuggled into EXPERIMENT.
+      if(method!=="transferOwnership"){
+        res.end(JSON.stringify({message:{role:"assistant",content:JSON.stringify({
+          action:"defer_lead",leadId,path:leadPath,query:selector,
+          answer:"The acquired source does not provide a supported owner-guard experiment for this exact selector.",
+          hypothesis:"",
+        })}}));
+        return;
+      }
       res.end(JSON.stringify({
         message: {
           role: "assistant",
@@ -364,7 +382,7 @@ contract PlainVault {
               constructorArgs: [],
               steps: [
                 { operation: "observe", function: "owner()", args: [] },
-                { operation: "send", function: method+"(uint256)", args: ["10"], sender: 1, expectRevert: true },
+                { operation: "send", function: method+"(address)", args: ["$account1"], sender: 1, expectRevert: true },
               ],
             },
           }),
@@ -392,7 +410,7 @@ contract PlainVault {
             result: {
               findings: [],
               outcome: "no_testable_candidate",
-              reason: "All executed probes were negative or observation_only across VaultA and VaultB.",
+              reason: "All source-bound experiments were negative across VaultA and VaultB.",
             },
           }),
         },
@@ -413,6 +431,7 @@ contract PlainVault {
     }));
   });
 
+  let auditLog = "";
   try {
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     const addr = server.address();
@@ -438,7 +457,7 @@ contract PlainVault {
     await mkdir(join(repoDir, "contracts"), { recursive: true });
     await writeFile(
       join(repoDir, "contracts", "VaultA.sol"),
-      "pragma solidity 0.8.4;\ncontract VaultA {\n  address public owner;\n  constructor(){ owner = msg.sender; }\n  function deposit(uint256 a) external {require(msg.sender == owner, \"owner\");}\n  function withdraw(uint256 a) external {}\n  function customSwap(uint256 a) external {}\n}\n",
+      "pragma solidity 0.8.4;\ncontract VaultA {\n  address public owner;\n  constructor(){ owner = msg.sender; }\n  function deposit(uint256 a) external {require(msg.sender == owner, \"owner\");}\n  function transferOwnership(address newOwner) external {require(msg.sender == owner, \"owner\"); owner = newOwner;}\n  function withdraw(uint256 a) external {}\n  function customSwap(uint256 a) external {}\n}\n",
     );
     await writeFile(
       join(repoDir, "contracts", "VaultB.sol"),
@@ -450,8 +469,8 @@ contract PlainVault {
     execFileSync("git", ["-C", repoDir, "add", "."]);
     execFileSync("git", ["-C", repoDir, "commit", "-q", "-m", "init"]);
 
-    process.env.LOCAL_ANALYZE_MODEL_TURNS = "1";
-    const auditLog = join(tmp, "audit.log");
+    process.env.LOCAL_ANALYZE_MODEL_TURNS = "24";
+    auditLog = join(tmp, "audit.log");
     const answer = await runLocalAudit(
       "Audit DeFi contracts",
       auditLog,
@@ -471,13 +490,14 @@ contract PlainVault {
         staticLeads: [
           { path: "source-1/contracts/VaultA.sol", line: 4, rule: "solidity-eth-transfer", message: "Check", severity: "WARNING" },
         ],
-        verifyPython: async (_path, fnName) =>
+        verifyPython: async (path, fnName) =>
           JSON.stringify({
-            status: "observation_only",
+            status: "behavior_not_observed",
             behavior_observed: false,
             kind: "solidity_sequence",
+            source_sha256: sha(await readFile(join(tmp, path), "utf8")),
             observations: { function: fnName, steps: [{ operation: "send", reverted: false, passed: true }] },
-            limitation: "Observation only.",
+            detail: "Source-bound conclusive negative fixture.",
           }),
         validateFinal: raw => {
           const parsed = JSON.parse(raw);
@@ -488,14 +508,22 @@ contract PlainVault {
 
     const parsedAnswer = JSON.parse(answer);
     assert.equal(parsedAnswer.findings.length, 0);
-    assert.ok(sawAnalyzeActionPrompt, "Bounded ANALYZE window must invoke model with discover_experiment");
-    assert.ok(reviewCalls >= 1, "REVIEW stage must invoke the final-result model");
-    assert.ok(sawMultiContractSummary, "REVIEW must receive the controller evidence summary even with one executable experiment");
+    assert.equal(sawAnalyzeActionPrompt, false,
+      "Unsupported hypotheses must be pruned before the model receives an ANALYZE proposal turn");
+    assert.equal(reviewCalls, 0,
+      "A fully pruned, zero-experiment inventory should finalize without an unnecessary model REVIEW call");
+    assert.equal(sawMultiContractSummary, false);
     const transcript = await readFile(auditLog, "utf8");
-    assert.match(transcript, /\[ANALYSIS_MODEL_WINDOW_STARTED\]/);
-    assert.match(transcript, /\[ANALYSIS_MODEL_EXPERIMENT_ADDED\]/);
-    assert.match(transcript, /\[MODEL_ANALYZE_SCENARIO_DISPATCHED\]/);
+    assert.match(transcript, /\[ANALYSIS_UNQUALIFIED_LEAD_PRUNED\]/);
+    assert.doesNotMatch(transcript, /\[ANALYSIS_MODEL_WINDOW_STARTED\]/);
+    assert.doesNotMatch(transcript, /\[ANALYSIS_MODEL_EXPERIMENT_ADDED\]/,
+      "Unsupported hypotheses must never be offered or admitted as experiments");
     assert.ok(seenKeepAlives.every(k => k === "45m"));
+  } catch (error) {
+    if (auditLog) {
+      try { console.error("[DEFI_ANALYSIS_AUDIT_LOG_BEGIN]\\n" + await readFile(auditLog, "utf8") + "\\n[DEFI_ANALYSIS_AUDIT_LOG_END]"); } catch {}
+    }
+    throw error;
   } finally {
     server.close();
     if (prevUrl === undefined) delete process.env.AUTOHACK_OLLAMA_URL;

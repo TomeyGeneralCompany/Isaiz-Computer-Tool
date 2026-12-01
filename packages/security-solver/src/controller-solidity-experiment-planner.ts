@@ -131,7 +131,7 @@ export interface PreparedSecurityExperiment {
   sequence:SoliditySequence;
 }
 export type ConstructionResult =
-  | {ok:true;experiments:PreparedSecurityExperiment[]}
+  | {ok:true;experiments:PreparedSecurityExperiment[];unresolved?:Array<{category:InvariantUnresolvedCategory;reason:string}>;fixtureSearchCheckpoint?:FixtureSearchCheckpoint}
   | {ok:false;code:string;detail:string;unresolvedCategory?:InvariantUnresolvedCategory;
       /** An independently executable alternative does not discharge another blocked source obligation. */
       partialExperiments?:PreparedSecurityExperiment[];
@@ -5816,7 +5816,8 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
     const relationKindCompatible=(kind:RelationalPropertyKind,property:InvariantPropertyKind)=>
       kind==='conservation'?property==='conservation':
       kind==='supply-accounting'?property==='supply-accounting':
-      kind==='share-accounting'?property==='share-accounting':false;
+      kind==='share-accounting'?property==='share-accounting':
+      kind==='interest-accrual'?property==='interest-accrual':false;
     for(const h of direct){
       const hWitnesses=h.witnesses.flatMap(w=>{
         const range=lineWitness(w.file,w.line);return range?[range]:[];
@@ -5824,7 +5825,7 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
       if(!hWitnesses.length){hypothesisFailures.push(h.id+':hypothesis_source_witness_unavailable');continue;}
       if(h.relational){
         const rel=h.relational;
-        if(!['conservation','supply-accounting','share-accounting'].includes(rel.propertyKind)){
+        if(!['conservation','supply-accounting','share-accounting','interest-accrual'].includes(rel.propertyKind)){
           hypothesisFailures.push(h.id+':no_typed_builder_for_'+rel.propertyKind);continue;
         }
         const targetFns=(contract.subNodes||[]).filter((fn:any)=>fn.type==='FunctionDefinition'&&
@@ -5954,9 +5955,11 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
   }
   const targetIsFinancialEntry=/^(?:deposit|withdraw|borrow|repay|mint|burn|redeem|swap|stake|unstake|claim|liquidate|flash|vest|fund|rebalance|harvest|compound)/i
     .test(input.targetSelector.split('.').pop()||'');
-  if(hypothesisFailures.length)return {ok:false,code:'HYPOTHESIS_CONSTRUCTION_INCOMPLETE',
-    detail:hypothesisFailures.slice(0,24).join('; ').slice(0,3000),
-    unresolvedCategory:'no_supported_property',partialExperiments:out,fixtureSearchCheckpoint};
+  if(hypothesisFailures.length&&!out.length){
+    return {ok:false,code:'HYPOTHESIS_CONSTRUCTION_INCOMPLETE',
+      detail:hypothesisFailures.slice(0,24).join('; ').slice(0,3000),
+      unresolvedCategory:'no_supported_property',fixtureSearchCheckpoint};
+  }
   // A source-specialized xMPH property may carry its own complete, source-bound
   // preparation graph. In that case unrelated generic fixture alternatives
   // must not suppress the independently executable property. Keep exceptions
@@ -5995,7 +5998,11 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
         .slice(0,16).join("; ").slice(0,3000),
       unresolvedCategory:"missing_fixture",partialExperiments:out};
   }
-  return {ok:true,experiments:out};
+  return {ok:true,experiments:out,
+    ...(hypothesisFailures.length?{unresolved:[{
+      category:'no_supported_property' as const,
+      reason:hypothesisFailures.slice(0,24).join('; ').slice(0,3000),
+    }]}:{})};
 }
 
 /** Bind exact acquired user-defined ABI types for this synchronous planning call.
