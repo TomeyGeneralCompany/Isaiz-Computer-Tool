@@ -865,6 +865,7 @@ export async function runLocalAudit(
         stillUnresolved:analysisProgressStore.experimentCertificate.unresolvedIds.length})+"\n");
     return verified;
   };
+  let hypothesisGateTracedCandidates:Awaited<ReturnType<typeof rankTracedSourceCandidates>>=[];
   const closeAnalysis=async(status:'complete'|'partial',reason='')=>{
     if(!stageLock||stageLock.currentStage!=='ANALYZE')return;
     if(!analysisProgressStore)throw new Error("ANALYSIS_PROGRESS_STORE_MISSING");
@@ -899,13 +900,13 @@ export async function runLocalAudit(
         // hypothesis source. It may qualify an exact non-Solidity probe when
         // the analysis queue contains no hypothesis for that target; it never
         // overrides an unsupported, deferred, or contradicted queue result.
-        const tracedPlans=matching.length===0&&source&&
+        const tracedSourcePlan=matching.length===0&&source&&
           !entry.plan.path.endsWith(".sol")&&
           /^[a-f0-9]{64}$/.test(source.sha256)&&source.content.length>0
-            ?await rankTracedSourceCandidates(root,[entry.plan.path]):[];
-        const tracedSourcePlan=tracedPlans.find(candidate=>
-          candidate.path===entry.plan.path&&candidate.selector===entry.plan.query&&
-          candidate.kind===entry.plan.answer);
+            ?hypothesisGateTracedCandidates.find(candidate=>
+              candidate.path===entry.plan.path&&candidate.selector===entry.plan.query&&
+              candidate.kind===entry.plan.answer)
+            :undefined;
         const controllerSourceQualified=!!tracedSourcePlan;
         if(controllerSourceQualified)await appendFile(logFile,
           "[HYPOTHESIS_GATE_CONTROLLER_SOURCE_QUALIFIED] "+JSON.stringify({
@@ -1448,6 +1449,7 @@ export async function runLocalAudit(
       JSON.stringify([...privilegedSolidityCandidates].map(([path,r])=>({path,selector:r.selector,role:r.role})))+'\n');
     const tracedCandidates=workflow && process.env.LOCAL_CONTROLLER_OWNED_ACTIONS!=='false'
       ? await rankTracedSourceCandidates(root,limits.initialSourcePaths||[]) : [];
+    hypothesisGateTracedCandidates=tracedCandidates;
     if(tracedCandidates.length)await appendFile(logFile,'[CONTROLLER_TRACED_SOURCE_CANDIDATES] '+
       JSON.stringify(tracedCandidates.slice(0,8).map(c=>({path:c.path,selector:c.selector,score:c.score,chain:c.chain})))+'\n');
     // Source locations have already been selected from an authorized workspace.
