@@ -114,7 +114,7 @@ export interface DeterministicAuditTurnInput {
   onAnalysisResult?: (result: DeterministicAnalysisResult) => void;
 }
 
-export interface PreparedExperimentCandidate {
+export export interface PreparedExperimentCandidate {
   id: string;
   hypothesisId?:string;
   path: string;
@@ -279,7 +279,7 @@ function runnerExperimentId(
  *      offline experiment constructor and return PreparedExperimentCandidates
  *      alongside explicit unresolved reasons when prerequisites are missing.
  */
-function qualifyHypothesisSet(input:{
+export function qualifyHypothesisSet(input:{
   graph:ProgramFactsGraph;sources:readonly SourceSnapshot[];
   hypotheses:readonly SecurityHypothesis[];
   candidates:readonly PreparedExperimentCandidate[];
@@ -325,7 +325,7 @@ function qualifyHypothesisSet(input:{
         h.relational.sourceWitnesses.some(w=>facts.some(f=>f.line===w.line&&
           f.kind===w.factKind&&f.symbol===w.symbol&&f.detail===w.detail))
       :matching.some(w=>expectedFacts[h.category].includes(w.factKind));
-    if(!categorySupported)return {hypothesisId:h.id,status:"unsupported" as const,
+    if(!categorySupported)return {...qualificationIdentity,hypothesisId:h.id,status:"unsupported" as const,
       reason:"The source witness fact does not support the hypothesis category.",
       sourceWitnesses};
     const constructed=input.candidates.some(c=>c.hypothesisId===h.id&&
