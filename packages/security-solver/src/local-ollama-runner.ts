@@ -848,27 +848,6 @@ export async function runLocalAudit(
         })+"\n");
         throw new Error("ANALYSIS_INCOMPLETE_SUSPENDED: "+reason);
       }
-      // QUALIFICATION GATE: Solidity plans enter EXPERIMENT only when the
-    // immutable analysis ledger links them to a source-witnessed, constructible
-    // hypothesis. Off-queue and unsupported plans are pruned here; their
-    // hypothesis dispositions remain in the durable progress checkpoint.
-    for(const entry of [...stagedPlans]){
-      if(!entry.plan.path.endsWith(".sol")||entry.plan.answer!=="solidity_sequence")continue;
-      const lead=analysisProgressStore.candidates.find(candidate=>
-        candidate.path===entry.plan.path&&candidate.selector===entry.plan.query);
-      const record=lead?analysisProgressStore.records.get(lead.id):undefined;
-      const qualified=!!record?.properties.some(property=>
-        property.experimentIds.includes(entry.id)&&
-        ["test_constructed","test_completed"].includes(property.state)&&
-        property.sourceWitnesses.some(w=>w.includes(lead!.sourceSha256)));
-      if(qualified)continue;
-      stageLock.pruneUnqualifiedExperiment(entry.id,
-        "no source-witnessed constructible hypothesis in the completed analysis inventory");
-      stagedPlans.splice(stagedPlans.indexOf(entry),1);
-      await appendFile(logFile,"[HYPOTHESIS_GATE_PLAN_PRUNED] "+JSON.stringify({
-        experimentId:entry.id,path:entry.plan.path,query:entry.plan.query,
-        reason:"unqualified_or_outside_analysis_inventory"})+"\n");
-    }
     await repairOutstandingLeadExperiments("initial");
 
       limits.onCandidateCoverage?.(analysisProgressStore.counts);
@@ -991,6 +970,27 @@ export async function runLocalAudit(
     // A completed analytical inventory does not mean construction has been
     // exhausted. Give every pending property a source-only full-graph repair
     // attempt, without repeating an identical failed strategy across resumes.
+      // QUALIFICATION GATE: Solidity plans enter EXPERIMENT only when the
+    // immutable analysis ledger links them to a source-witnessed, constructible
+    // hypothesis. Off-queue and unsupported plans are pruned here; their
+    // hypothesis dispositions remain in the durable progress checkpoint.
+    for(const entry of [...stagedPlans]){
+      if(!entry.plan.path.endsWith(".sol")||entry.plan.answer!=="solidity_sequence")continue;
+      const lead=analysisProgressStore.candidates.find(candidate=>
+        candidate.path===entry.plan.path&&candidate.selector===entry.plan.query);
+      const record=lead?analysisProgressStore.records.get(lead.id):undefined;
+      const qualified=!!record?.properties.some(property=>
+        property.experimentIds.includes(entry.id)&&
+        ["test_constructed","test_completed"].includes(property.state)&&
+        property.sourceWitnesses.some(w=>w.includes(lead!.sourceSha256)));
+      if(qualified)continue;
+      stageLock.pruneUnqualifiedExperiment(entry.id,
+        "no source-witnessed constructible hypothesis in the completed analysis inventory");
+      stagedPlans.splice(stagedPlans.indexOf(entry),1);
+      await appendFile(logFile,"[HYPOTHESIS_GATE_PLAN_PRUNED] "+JSON.stringify({
+        experimentId:entry.id,path:entry.plan.path,query:entry.plan.query,
+        reason:"unqualified_or_outside_analysis_inventory"})+"\n");
+    }
     await repairOutstandingLeadExperiments("initial");
     if(adapter==="deterministic")stageLock.assertAnalysisInventoryExhausted();
     limits.onCandidateCoverage?.(analysisProgressStore.counts);
