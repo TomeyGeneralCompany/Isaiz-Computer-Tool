@@ -783,7 +783,7 @@ export async function runLocalAudit(
             (q.selector===plan.query||normalizeSelector(q.selector)===normalizeSelector(plan.query))&&
             (!q.recommendedProbeKind||q.recommendedProbeKind===plan.answer)&&
             q.sourceWitnesses.some(w=>w.includes(source.sha256)));
-          if(matching.length!==1)continue;
+          if(!matching.length)continue;
           const {record,q}=matching[0];
           const lead=analysisProgressStore.candidates.find(candidate=>
             candidate.path===source.path&&candidate.sourceSha256===source.sha256);
@@ -877,16 +877,17 @@ export async function runLocalAudit(
           (q.selector===entry.plan.query||normalizeSelector(q.selector)===normalizeSelector(entry.plan.query)));
         const matching=candidates.filter(({q})=>
           !q.recommendedProbeKind||q.recommendedProbeKind===entry.plan.answer);
-        const qualified=matching.length===1&&matching[0].q.status==="supported"&&
-          (entry.plan.path.endsWith(".sol")
-            ?entry.plan.answer==="solidity_sequence"&&
-              (()=>{const {record,q}=matching[0];const lead=analysisProgressStore!.candidates.find(candidate=>
-                candidate.path===entry.plan.path&&candidate.sourceSha256===record.sourceSha256);
-                return !!lead&&record.properties.some(property=>
-                  property.id===q.hypothesisId&&property.experimentIds.includes(entry.id)&&
-                  ["test_constructed","test_completed"].includes(property.state)&&
-                  property.sourceWitnesses.some(w=>w.includes(lead.sourceSha256));})()
-            :matching[0].q.language!=="solidity");
+        const qualified=entry.plan.path.endsWith(".sol")
+          ?entry.plan.answer==="solidity_sequence"&&matching.some(({record,q})=>{
+            if(q.status!=="supported")return false;
+            const lead=analysisProgressStore!.candidates.find(candidate=>
+              candidate.path===entry.plan.path&&candidate.sourceSha256===record.sourceSha256);
+            return !!lead&&record.properties.some(property=>
+              property.id===q.hypothesisId&&property.experimentIds.includes(entry.id)&&
+              ["test_constructed","test_completed"].includes(property.state)&&
+              property.sourceWitnesses.some(w=>w.includes(lead.sourceSha256));
+          })
+          :matching.some(({q})=>q.status==="supported"&&q.language!=="solidity");
         if(qualified)continue;
         stageLock.pruneUnqualifiedExperiment(entry.id,
           "no unique source-witnessed supported hypothesis qualifies this experiment plan");
