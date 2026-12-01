@@ -510,8 +510,9 @@ contract PlainVault {
     assert.equal(parsedAnswer.findings.length, 0);
     assert.equal(sawAnalyzeActionPrompt, false,
       "Unsupported hypotheses must be pruned before the model receives an ANALYZE proposal turn");
-    assert.ok(reviewCalls >= 1, "REVIEW stage must invoke the final-result model");
-    assert.ok(sawMultiContractSummary, "REVIEW must receive the controller evidence summary after complete source-inventory coverage");
+    assert.equal(reviewCalls, 0,
+      "A fully pruned, zero-experiment inventory should finalize without an unnecessary model REVIEW call");
+    assert.equal(sawMultiContractSummary, false);
     const transcript = await readFile(auditLog, "utf8");
     assert.match(transcript, /\[ANALYSIS_UNQUALIFIED_LEAD_PRUNED\]/);
     assert.doesNotMatch(transcript, /\[ANALYSIS_MODEL_WINDOW_STARTED\]/);
