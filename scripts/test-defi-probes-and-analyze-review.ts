@@ -357,6 +357,17 @@ contract PlainVault {
       assert.ok(leadIdMatch,'A current model action must be scoped to a source-hashed lead packet');
       const [,leadPath,selector]=leadIdMatch;
       const method=selector.split('.').at(-1);
+      // Exercise one constructible, source-qualified model proposal. The other
+      // immutable leads are deliberately deferred with an explicit disposition;
+      // unsupported hypotheses must not be smuggled into EXPERIMENT.
+      if(method!=="deposit"){
+        res.end(JSON.stringify({message:{role:"assistant",content:JSON.stringify({
+          action:"defer_lead",leadId,path:leadPath,query:selector,
+          answer:"The acquired source does not provide a supported owner-guard experiment for this exact selector.",
+          hypothesis:"",
+        })}}));
+        return;
+      }
       res.end(JSON.stringify({
         message: {
           role: "assistant",
