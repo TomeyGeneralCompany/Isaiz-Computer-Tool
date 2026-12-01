@@ -343,14 +343,26 @@ contract PlainVault {
       const fmtJson = JSON.stringify(payload.format || {});
       assert.doesNotMatch(fmtJson, /"(?:minLength|maxLength|pattern)"/, "ANALYZE format must strip GBNF-exploding constraints");
       assert.equal(payload.format?.properties?.result, undefined, "ANALYZE format must omit final result schema");
-      assert.ok(Array.isArray(payload.format?.properties?.leadId?.enum) && payload.format.properties.leadId.enum.length === 1,
+      const pendingLeadIds=payload.format?.properties?.leadId?.enum;
+      assert.ok(Array.isArray(pendingLeadIds) && pendingLeadIds.length >= 1 &&
+        pendingLeadIds.every((id:any)=>/^[a-f0-9]{64}$/.test(id)),
+        "ANALYZE format must pin leadId to the exact pending enum instead of a 64-char regex");
+      // Earlier turns remain in the transcript, but only IDs in the current
+      // schema enum are actionable. Select one current ID and locate its packet.
+      const leadId=String(pendingLeadIds[0]);
+      const packetText=payload.messages.map((m:any)=>String(m.content||'')).join('\n');
+      const escapedLeadId=leadId.replace(/[.*+?^${}()|[\]\\]/g,'\\      assert.ok(Array.isArray(payload.format?.properties?.leadId?.enum) && payload.format.properties.leadId.enum.length === 1,
         "ANALYZE format must pin leadId to exact pending enum instead of 64-char regex");
       // Earlier turns remain in the transcript, but their lead IDs are no longer actionable.
       // Read the newest bounded packet so this fixture follows the controller's current enum.
       const packetText=String(payload.messages?.at(-1)?.content||'');
       const leadIdMatch=packetText.match(/"id":"([a-f0-9]{64})","path":"(source-[^"]+\.sol)","selector":"([^"]+)"/);
       assert.ok(leadIdMatch,'A model action must be scoped to a source-hashed lead packet');
-      const [,leadId,leadPath,selector]=leadIdMatch;
+      const [,leadId,leadPath,selector]=leadIdMatch;');
+      const leadIdMatch=packetText.match(new RegExp(
+        '"id":"'+escapedLeadId+'","path":"(source-[^"]+\\.sol)","selector":"([^"]+)"'));
+      assert.ok(leadIdMatch,'A current model action must be scoped to a source-hashed lead packet');
+      const [,leadPath,selector]=leadIdMatch;
       const method=selector.split('.').at(-1);
       res.end(JSON.stringify({
         message: {
