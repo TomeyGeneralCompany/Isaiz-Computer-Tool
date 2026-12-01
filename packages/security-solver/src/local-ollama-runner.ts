@@ -324,6 +324,7 @@ export async function runLocalAudit(
   const sourceTotals=new Map<string,number>();
   let stageLock:ControllerStageLock|null=null;
   const stagedPlans:Array<{id:string;plan:{action:'plan_probe';path:string;query:string;answer:string;hypothesis:string;sequence?:unknown}}>=[];
+  let controllerTracedCandidates:Awaited<ReturnType<typeof rankTracedSourceCandidates>>=[];
   const stagedAttempted=new Set<string>();
   let activeStageCandidate:string|null=null;
   const activeStagedPlanMatches=(path:string,query:string,kind:string,sequence?:unknown)=>{
@@ -900,7 +901,7 @@ export async function runLocalAudit(
         // the analysis queue contains no hypothesis for that target; it never
         // overrides an unsupported, deferred, or contradicted queue result.
         const tracedSourcePlan=matching.length===0
-          ?tracedCandidates.find(candidate=>candidate.path===entry.plan.path&&
+          ?controllerTracedCandidates.find(candidate=>candidate.path===entry.plan.path&&
             candidate.selector===entry.plan.query&&candidate.kind===entry.plan.answer)
           :undefined;
         const controllerSourceQualified=!!tracedSourcePlan&&!!source&&
@@ -1447,6 +1448,7 @@ export async function runLocalAudit(
       JSON.stringify([...privilegedSolidityCandidates].map(([path,r])=>({path,selector:r.selector,role:r.role})))+'\n');
     const tracedCandidates=workflow && process.env.LOCAL_CONTROLLER_OWNED_ACTIONS!=='false'
       ? await rankTracedSourceCandidates(root,limits.initialSourcePaths||[]) : [];
+    controllerTracedCandidates=tracedCandidates;
     if(tracedCandidates.length)await appendFile(logFile,'[CONTROLLER_TRACED_SOURCE_CANDIDATES] '+
       JSON.stringify(tracedCandidates.slice(0,8).map(c=>({path:c.path,selector:c.selector,score:c.score,chain:c.chain})))+'\n');
     // Source locations have already been selected from an authorized workspace.
