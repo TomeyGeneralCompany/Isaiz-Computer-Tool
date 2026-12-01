@@ -29,7 +29,7 @@ import {
   type ProgramFact,
   type ProgramFactsGraph,
 } from "./program-facts";
-import type { LeadAnalysisDecision, LeadAnalysisInput } from "./hypothesis-engine";
+import type { LeadAnalysisDecision, LeadAnalysisInput, SecurityHypothesis } from "./hypothesis-engine";
 import {
   runClosedLoopLeadAnalysis,
   runPreparedFinancialFoundryProperty,
@@ -142,8 +142,14 @@ export interface ConstructionFeasibility {
   skippedReason?: string;
 }
 
+export type HypothesisGateStatus="supported"|"unsupported"|"contradicted"|"deferred";
+export interface HypothesisQualification {
+  hypothesisId:string;status:HypothesisGateStatus;reason:string;sourceWitnesses:string[];
+}
+
 export interface DeterministicAnalysisResult {
   decision: LeadAnalysisDecision;
+  hypothesisQualifications:HypothesisQualification[];
   analyticalDisposition: AnalyticalDisposition;
   constructionFeasibility: ConstructionFeasibility;
   experimentCandidates: PreparedExperimentCandidate[];
@@ -270,6 +276,67 @@ function runnerExperimentId(
  *      offline experiment constructor and return PreparedExperimentCandidates
  *      alongside explicit unresolved reasons when prerequisites are missing.
  */
+function qualifyHypothesisSet(input:{
+  graph:ProgramFactsGraph;sources:readonly SourceSnapshot[];
+  hypotheses:readonly SecurityHypothesis[];
+  candidates:readonly PreparedExperimentCandidate[];
+}):HypothesisQualification[] {
+  const expectedFacts:Record<SecurityHypothesis["category"],readonly ProgramFact["kind"][]>={
+    privileged_primitive:["privileged_primitive","symbolic_finding"],
+    minting:["mint_or_burn","foundry_invariant_violated","property_counterexample"],
+    value_extraction:["value_transfer","taint_flow","symbolic_finding"],
+    reinitialization:["initializer"],
+    access_control:["unguarded_mutation","symbolic_finding","property_counterexample"],
+    accounting_invariant:["state_write","foundry_property_held","property_counterexample"],
+    relational_state:["state_write","entry_point","property_counterexample"],
+    injection_html:["sink_html","property_counterexample"],
+    path_traversal:["sink_path"],
+    command_or_eval:["sink_command","taint_flow"],
+    deserialization:["sink_deserialization"],
+    sql_injection:["sink_sql"],
+    static_triage:["static_finding"],
+  };
+  return input.hypotheses.map(h=>{
+    const snapshot=input.sources.find(source=>source.path===h.file);
+    const facts=input.graph.byFile.get(h.file)?.facts||[];
+    const matching=h.witnesses.filter(w=>{
+      const sourceFact=facts.some(f=>f.line===w.line&&f.kind===w.factKind&&
+        f.symbol===w.symbol&&f.detail===w.detail);
+      if(!snapshot||w.line<1||!sourceFact)return false;
+      const lineStart=snapshot.content.split("\n").slice(0,w.line-1).join("\n").length;
+      return lineStart<snapshot.content.length||w.line===1;
+    });
+    const sourceWitnesses=matching.map(w=>
+      [w.file,snapshot!.sha256,w.line,w.symbol||"",w.factKind].join(":"));
+    const refuted=facts.some(f=>f.kind==="smt_unsat_guard"&&
+      (!f.symbol||f.symbol===h.selector||f.symbol.endsWith("."+h.selector)||
+       h.selector.endsWith("."+f.symbol)));
+    if(refuted)return {hypothesisId:h.id,status:"contradicted" as const,
+      reason:"Source-linked SMT evidence refuted the hypothesis guard.",
+      sourceWitnesses};
+    if(!snapshot||!matching.length)return {hypothesisId:h.id,status:"unsupported" as const,
+      reason:"No current, source-revision-bound witness supports this hypothesis.",
+      sourceWitnesses};
+    const categorySupported=h.relational
+      ?h.relational.sourceWitnesses.length>0&&h.relational.entrypoints.length>=2&&
+        h.relational.sourceWitnesses.some(w=>facts.some(f=>f.line===w.line&&
+          f.kind===w.factKind&&f.symbol===w.symbol&&f.detail===w.detail))
+      :matching.some(w=>expectedFacts[h.category].includes(w.factKind));
+    if(!categorySupported)return {hypothesisId:h.id,status:"unsupported" as const,
+      reason:"The source witness fact does not support the hypothesis category.",
+      sourceWitnesses};
+    const constructed=input.candidates.some(c=>c.hypothesisId===h.id&&
+      c.witnesses.some(w=>w.path===h.file&&w.sourceSha256===snapshot.sha256));
+    return constructed
+      ?{hypothesisId:h.id,status:"supported" as const,
+         reason:"Category-matched source evidence is bound to a constructible experiment.",
+         sourceWitnesses}
+      :{hypothesisId:h.id,status:"deferred" as const,
+         reason:"Source evidence supports investigation, but no source-bound experiment was constructible in the primary pass.",
+         sourceWitnesses};
+  });
+}
+
 export function evaluateDeterministicAnalysisTurn(
   input: DeterministicAuditTurnInput,
 ): DeterministicAnalysisResult | null {
@@ -401,6 +468,13 @@ export function evaluateDeterministicAnalysisTurn(
     }
   }
 
+  const hypothesisQualifications=qualifyHypothesisSet({graph,sources:input.sources,
+    hypotheses:decision.matchedHypotheses,candidates:experimentCandidates});
+  if(!smtRefuted&&hypothesisQualifications.length>0&&
+    !hypothesisQualifications.some(q=>q.status==="supported")){
+    analyticalDisposition.status="uncertain";
+    analyticalDisposition.reason="Qualification gate held all matched hypotheses out of the primary experiment queue.";
+  }
   const constructionFeasibility: ConstructionFeasibility = {
     attempted: constructionAttempted,
     feasible: experimentCandidates.length > 0,
@@ -412,6 +486,7 @@ export function evaluateDeterministicAnalysisTurn(
 
   return {
     decision,
+    hypothesisQualifications,
     analyticalDisposition,
     constructionFeasibility,
     experimentCandidates,
@@ -481,15 +556,18 @@ export function driveDeterministicAuditTurn(
         }
       }
 
-      const chosenAction = can(decision.action)
+      const gateDeferred=analysis.hypothesisQualifications.length>0&&
+        !analysis.hypothesisQualifications.some(q=>q.status==="supported");
+      const chosenAction = gateDeferred?"defer_lead":can(decision.action)
         ? decision.action
         : can("assess_lead")
           ? "assess_lead"
           : "defer_lead";
+      const gateSuffix=gateDeferred?` [Qualification gate deferred ${analysis.hypothesisQualifications.length} hypothesis(es); held for fallback review.]`:"";
       const unresolvedSuffix =
         analysis.unresolvedReasons.length > 0 && chosenAction === "assess_lead"
           ? ` [Unresolved experiment prerequisites: ${analysis.unresolvedReasons.slice(0, 2).join("; ")}]`
-          : "";
+          : gateSuffix;
       return {
         action: chosenAction,
         leadId: decision.leadId,
