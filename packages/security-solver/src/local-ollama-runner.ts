@@ -35,6 +35,7 @@ import {homedir} from "node:os";
 import {fileURLToPath} from "node:url";
 import {parse as parseSolidity} from '@solidity-parser/parser';
 import {AnalysisProgressStore,type CandidateCoverage} from "./deterministic/analysis-progress-store";
+import {qualifyHypothesisSet} from "./deterministic/analysis-review-driver";
 import type {FixtureSearchCheckpoint} from "./deterministic/fixture-dependency-planner";
 import {sourceRepairRoutes} from "./deterministic/typed-repair-routes";
 import {repairAttemptIdentity} from "./deterministic/repair-attempt-identity";
@@ -779,7 +780,7 @@ export async function runLocalAudit(
           if(stagedPlans.some(entry=>entry.id===id)||stagedAttempted.has(id))continue;
           const matching=saved.filter(({record,q})=>
             record.sourceSha256===source.sha256&&q.file===source.path&&
-            q.status!=="contradicted"&&(q.status==="unsupported"||q.status==="deferred")&&
+            typeof q.selector==="string"&&q.status!=="contradicted"&&(q.status==="unsupported"||q.status==="deferred")&&
             (q.selector===plan.query||normalizeSelector(q.selector)===normalizeSelector(plan.query))&&
             (!q.recommendedProbeKind||q.recommendedProbeKind===plan.answer));
           if(!matching.length)continue;
@@ -874,19 +875,35 @@ export async function runLocalAudit(
         .flatMap(record=>(record.hypothesisQualifications||[]).map(q=>({record,q})));
       const normalizeSelector=(value:string)=>value.split(".").at(-1)||value;
       for(const entry of [...stagedPlans]){
-        const candidates=allQualifications.filter(({q})=>q.file===entry.plan.path&&
+        const source=deterministicSourceSnapshots.find(snapshot=>snapshot.path===entry.plan.path);
+        const leadHypotheses=source?hypothesesForLead(entry.plan.path,entry.plan.query):[];
+        const sourceQualifications=source&&deterministicProgramGraph
+          ?qualifyHypothesisSet({graph:deterministicProgramGraph,
+            sources:deterministicSourceSnapshots,hypotheses:leadHypotheses,candidates:[]})
+          :[];
+        const lead=analysisProgressStore.candidates.find(candidate=>
+          candidate.path===entry.plan.path&&candidate.sourceSha256===source?.sha256&&
+          (candidate.selector===entry.plan.query||
+            normalizeSelector(candidate.selector)===normalizeSelector(entry.plan.query)));
+        if(lead&&sourceQualifications.length)
+          analysisProgressStore.recordHypothesisQualifications(lead.id,sourceQualifications);
+        const candidates=[
+          ...allQualifications,
+          ...sourceQualifications.map(q=>({record:lead?
+            analysisProgressStore!.records.get(lead.id):undefined,q})),
+        ].filter(({q})=>q.file===entry.plan.path&&typeof q.selector==="string"&&
           (q.selector===entry.plan.query||normalizeSelector(q.selector)===normalizeSelector(entry.plan.query)));
         const matching=candidates.filter(({q})=>
           !q.recommendedProbeKind||q.recommendedProbeKind===entry.plan.answer);
         const qualified=entry.plan.path.endsWith(".sol")
           ?entry.plan.answer==="solidity_sequence"&&matching.some(({record,q})=>{
             if(q.status!=="supported")return false;
-            const lead=analysisProgressStore!.candidates.find(candidate=>
+            const qualifiedLead=analysisProgressStore!.candidates.find(candidate=>
               candidate.path===entry.plan.path&&candidate.sourceSha256===record.sourceSha256);
-            return !!lead&&record.properties.some(property=>
+            return !!qualifiedLead&&record.properties.some(property=>
               property.id===q.hypothesisId&&property.experimentIds.includes(entry.id)&&
               ["test_constructed","test_completed"].includes(property.state)&&
-              property.sourceWitnesses.some(w=>w.includes(lead.sourceSha256)));
+              property.sourceWitnesses.some(w=>w.includes(qualifiedLead.sourceSha256)));
           })
           :matching.some(({q})=>q.status==="supported"&&q.language!=="solidity");
         if(qualified)continue;
