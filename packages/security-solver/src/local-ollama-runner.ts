@@ -2151,22 +2151,11 @@ export async function runLocalAudit(
           })+'\n');
           const unresolvedSummary=JSON.stringify(disposition.unresolvedIds.map(id=>({
             id,reasons:disposition.pendingReasons[id]||[]}))).slice(0,1400);
-          if(adapter==="deterministic"){
-            throw new Error('EXPERIMENT_INCOMPLETE_SUSPENDED: '+
-              disposition.conclusive+' experimentally verified, '+
-              disposition.sourceUnavailable+' source-unavailable, '+
-              disposition.unresolvedIds.length+' explicitly unresolved; pending='+unresolvedSummary+
-              '; checkpoint '+analysisProgressStore.path);
-          }
-          limits.onCandidateCoverage?.(analysisProgressStore.counts);
-          stageLock.completeExperiments();
-          limits.onExperimentLedger?.({selected:stageLock.candidateCount,
-            resolved:stageLock.completedCount,outcomes:stageLock.outcomeCounts});
-          await appendFile(logFile,'[EXPERIMENT_COMPLETE] '+
-            JSON.stringify({resolved:stageLock.completedCount,outcomes:stageLock.outcomeCounts,
-              unresolvedInventory:disposition.unresolvedIds.length})+"\n");
-          await appendFile(logFile,'[STAGE_UNLOCK] EXPERIMENT -> REVIEW\n');
-          continue;
+          throw new Error('EXPERIMENT_INCOMPLETE_SUSPENDED: '+
+            disposition.conclusive+' experimentally verified, '+
+            disposition.sourceUnavailable+' source-unavailable, '+
+            disposition.unresolvedIds.length+' unresolved; pending='+unresolvedSummary+
+            '; checkpoint '+analysisProgressStore.path);
         }
         stageLock.completeExperiments(certificate);
         limits.onExperimentLedger?.({selected:stageLock.candidateCount,
