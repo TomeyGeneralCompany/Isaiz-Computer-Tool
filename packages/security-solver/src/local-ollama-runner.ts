@@ -858,7 +858,7 @@ export async function runLocalAudit(
         stagedPlans.splice(stagedPlans.indexOf(entry),1);
         await appendFile(logFile,"[HYPOTHESIS_GATE_PLAN_PRUNED] "+JSON.stringify({
           experimentId:entry.id,path:entry.plan.path,query:entry.plan.query,
-          reason:"unqualified_or_outside_analysis_inventory"})+"\\n");
+          reason:"unqualified_or_outside_analysis_inventory"})+"\n");
       }
     };
     // An exhausted turn budget or missing analytical evidence is a suspended
