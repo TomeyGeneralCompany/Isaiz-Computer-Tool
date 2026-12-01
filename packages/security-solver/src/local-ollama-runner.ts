@@ -870,6 +870,7 @@ export async function runLocalAudit(
         reason:"unqualified_or_outside_analysis_inventory"})+"\n");
     }
     await repairOutstandingLeadExperiments("initial");
+
       limits.onCandidateCoverage?.(analysisProgressStore.counts);
       const partialCert=stageLock.analysisClosureCertificate("partial",reason||"model_analysis_partial");
       stageLock.completeAnalysis("partial",reason||"model_analysis_partial");
