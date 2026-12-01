@@ -837,6 +837,30 @@ export async function runLocalAudit(
   const closeAnalysis=async(status:'complete'|'partial',reason='')=>{
     if(!stageLock||stageLock.currentStage!=='ANALYZE')return;
     if(!analysisProgressStore)throw new Error("ANALYSIS_PROGRESS_STORE_MISSING");
+    const pruneUnqualifiedSolidityPlans=async()=>{
+      if(!stageLock||!analysisProgressStore||stageLock.currentStage!=="ANALYZE")
+        throw new Error("HYPOTHESIS_QUALIFICATION_STAGE_REQUIRED");
+      // Solidity plans enter EXPERIMENT only when the immutable analysis
+      // ledger links them to a source-witnessed, constructible hypothesis.
+      // Unsupported plans are held in the durable checkpoint for fallback.
+      for(const entry of [...stagedPlans]){
+        if(!entry.plan.path.endsWith(".sol")||entry.plan.answer!=="solidity_sequence")continue;
+        const lead=analysisProgressStore.candidates.find(candidate=>
+          candidate.path===entry.plan.path&&candidate.selector===entry.plan.query);
+        const record=lead?analysisProgressStore.records.get(lead.id):undefined;
+        const qualified=!!record?.properties.some(property=>
+          property.experimentIds.includes(entry.id)&&
+          ["test_constructed","test_completed"].includes(property.state)&&
+          property.sourceWitnesses.some(w=>w.includes(lead!.sourceSha256)));
+        if(qualified)continue;
+        stageLock.pruneUnqualifiedExperiment(entry.id,
+          "no source-witnessed constructible hypothesis in the completed analysis inventory");
+        stagedPlans.splice(stagedPlans.indexOf(entry),1);
+        await appendFile(logFile,"[HYPOTHESIS_GATE_PLAN_PRUNED] "+JSON.stringify({
+          experimentId:entry.id,path:entry.plan.path,query:entry.plan.query,
+          reason:"unqualified_or_outside_analysis_inventory"})+"\\n");
+      }
+    };
     // An exhausted turn budget or missing analytical evidence is a suspended
     // investigation, never a successful REPORT with abandoned candidates.
     if(status!=="complete"){
@@ -848,7 +872,8 @@ export async function runLocalAudit(
         })+"\n");
         throw new Error("ANALYSIS_INCOMPLETE_SUSPENDED: "+reason);
       }
-    await repairOutstandingLeadExperiments("initial");
+      await pruneUnqualifiedSolidityPlans();
+      await repairOutstandingLeadExperiments("initial");
 
       limits.onCandidateCoverage?.(analysisProgressStore.counts);
       const partialCert=stageLock.analysisClosureCertificate("partial",reason||"model_analysis_partial");
@@ -943,31 +968,8 @@ export async function runLocalAudit(
     // Update the human-readable inventory artifact after every batch. The
     // initial snapshot alone would misleadingly report zero processed forever.
     const inventorySnapshot={
-      totalCandidates:analysisProgressStore.records.size,
-      admittedCount:analysisProgressStore.assessed,
-      queuedCount:analysisProgressStore.remaining,
-      blockedCount:analysisInventoryMeta.blockedCount,
-      processedBatches:analysisProgressStore.processedBatches,
-      candidates:analysisProgressStore.candidates.map(({sourceExcerpt:_excerpt,...candidate})=>({
-        ...candidate,lifecycle:analysisProgressStore!.records.get(candidate.id)?.lifecycle,
-      })),
-    };
-    const inventoryDestination=logFile+".analysis-candidates.json";
-    const inventoryTemporary=inventoryDestination+"."+process.pid+".tmp";
-    await writeFile(inventoryTemporary,JSON.stringify(inventorySnapshot,null,2),{mode:0o600});
-    await rename(inventoryTemporary,inventoryDestination);
-    await appendFile(logFile,"[ANALYSIS_BATCH_COMPLETE] "+JSON.stringify({
-      batch:analysisProgressStore.processedBatches,
-      resolved:analysisProgressStore.assessed,
-      inventoryTotal:analysisProgressStore.records.size,
-      queuedRemaining:analysisProgressStore.remaining,
-    })+"\n");
-    if(adapter==="deterministic" && analysisProgressStore.remaining>0){
-      const admitted=await admitNextAnalysisBatch();
-      if(admitted===0)throw new Error("ANALYSIS_INVENTORY_STALLED: queued candidates could not be admitted");
-      return;
-    }
-    // A completed analytical inventory does not mean construction has been
+      totalCandidate    await pruneUnqualifiedSolidityPlans();
+s been
     // exhausted. Give every pending property a source-only full-graph repair
     // attempt, without repeating an identical failed strategy across resumes.
       // QUALIFICATION GATE: Solidity plans enter EXPERIMENT only when the
