@@ -916,9 +916,12 @@ export async function runLocalAudit(
           matchingHypotheses:matching.map(({q})=>({id:q.hypothesisId,status:q.status}))})+"\n");
       }
     };
+    const noUnassessedPlanInventory=stageLock.coverage.allComplete&&
+      stageLock.analysisProgress.pendingIds.length===0&&
+      analysisProgressStore.remaining===0&&stagedPlans.length===0;
     // No plan crosses the hypothesis gate from a partial analysis inventory.
-    // Persist the exact frontier and resume analysis before EXPERIMENT can open.
-    if(status!=="complete"){
+    // A truly empty, fully read inventory is a valid no-finding result.
+    if(status!=="complete"&&!noUnassessedPlanInventory){
       await analysisProgressStore.save();
       const partialCert=stageLock.analysisClosureCertificate("partial",reason||"analysis_incomplete");
       limits.onAnalysisCertificate?.(partialCert);
@@ -1001,8 +1004,9 @@ export async function runLocalAudit(
     analysisProgressStore.processedBatches++;
     analysisInventoryMeta.queuedRemaining=analysisProgressStore.remaining;
     await analysisProgressStore.save();
-    const emptyAnalyzedInventory=stageLock.analysisLeads.length===0&&
-      stageLock.analysisProgress.pendingIds.length===0&&stagedPlans.length===0;
+    const emptyAnalyzedInventory=stageLock.coverage.allComplete&&
+      stageLock.analysisProgress.pendingIds.length===0&&
+      analysisProgressStore.remaining===0&&stagedPlans.length===0;
     const effectiveStatus=emptyAnalyzedInventory?"complete":
       status==="complete"&&adapter!=="deterministic"&&
       (analysisProgressStore.remaining>0||stageLock.analysisProgress.pendingIds.length>0)
