@@ -863,6 +863,12 @@ export async function runLocalAudit(
       // Candidate experiment identity must match the actual stage-owned queue,
       // not the offline planner's separate SHA identifier.
       const constructed=detail?.experimentCandidates||[];
+      // The verifier identifies an executable probe by its target and
+      // transaction sequence; hypothesis wording is metadata.
+      const sameExecutablePlan=(candidate:{path:string;selector:string;sequence?:unknown},
+        entry:{plan:{path:string;query:string;sequence?:unknown}})=>
+        candidate.path===entry.plan.path && candidate.selector===entry.plan.query &&
+        JSON.stringify(candidate.sequence)===JSON.stringify(entry.plan.sequence);
       // Some source-grounded plans are admitted during READ before detailed
       // ANALYZE property construction. They still belong to the exact immutable
       // lead selector; never orphan successful EVM proof merely because the
@@ -870,9 +876,7 @@ export async function runLocalAudit(
       const scheduled=stagedPlans.filter(entry=>
         entry.plan.path===lead.path && entry.plan.query===lead.selector);
       const missing=constructed.filter(candidate=>!scheduled.some(entry=>
-        candidate.path===entry.plan.path && candidate.selector===entry.plan.query &&
-        candidate.hypothesis===entry.plan.hypothesis &&
-        JSON.stringify(candidate.sequence)===JSON.stringify(entry.plan.sequence)));
+        sameExecutablePlan(candidate,entry)));
       const inventoryEntry=analysisProgressStore.candidates.find(x=>x.id===lead.id);
       const highRiskPending=!!inventoryEntry?.selectionReasons.some(x=>
         x.startsWith("financial_entrypoint")||x.startsWith("shared_state_coupling"));
@@ -882,9 +886,7 @@ export async function runLocalAudit(
         highRiskPending||!reason.startsWith("UNKNOWN_ASSERTION(no_supported_property)"));
       const propertyObligations=new Map<string,{id:string;experimentIds:string[];sourceWitnesses:string[]}>();
       for(const entry of scheduled){
-        const candidate=constructed.find(candidate=>candidate.path===entry.plan.path&&
-          candidate.selector===entry.plan.query&&candidate.hypothesis===entry.plan.hypothesis&&
-          JSON.stringify(candidate.sequence)===JSON.stringify(entry.plan.sequence));
+        const candidate=constructed.find(candidate=>sameExecutablePlan(candidate,entry));
         const witnesses=candidate?.witnesses.map(w=>
           [w.path,w.sourceSha256,w.start,w.end,w.symbol].join(':'))||[];
         if(!witnesses.length||!witnesses.some(x=>x.includes(lead.sourceSha256))||
@@ -2495,6 +2497,17 @@ export async function runLocalAudit(
         ? controllerOwnedNextAction(constraints,workflow.snapshot().pending)
         : structured && workflow && process.env.LOCAL_CONTROLLER_OWNED_ACTIONS!=='false'
           ? controllerOwnedNextAction(constraints,workflow.snapshot().pending) : null;
+      // ANALYZE proposals must belong to the active immutable analysis lead.
+      // The generic controller shortcut can otherwise schedule a different
+      // source function and produce evidence that does not discharge the queue.
+      if(stageLock?.currentStage==='ANALYZE' && controllerAction &&
+         ['plan_probe','discover_experiment','verify_source'].includes(controllerAction.action)){
+        await appendFile(logFile,'[ANALYSIS_QUEUE_BYPASS_BLOCKED] '+JSON.stringify({
+          action:controllerAction.action,path:controllerAction.path,query:controllerAction.query,
+          pendingLeadId:nextAnalysisPacket()?.id,
+        })+'\n');
+        controllerAction=null;
+      }
       if(stageLock?.currentStage==='READ' && controllerAction?.action==='read_file'){
         const firstUnread=controllerAction.path==='audit-policy.txt'
           ?stageLock.auditPolicyNextOffset
@@ -3060,6 +3073,9 @@ export async function runLocalAudit(
             existingExperimentIds.add(JSON.stringify([
               entry.plan.path,entry.plan.query,entry.plan.hypothesis,entry.plan.sequence,
             ]));
+            existingExperimentIds.add(JSON.stringify([
+              entry.plan.path,entry.plan.query,entry.plan.sequence,
+            ]));
           }
           const activeRepoCommit=activePacket?.sourceCommit ||
             (activePacket?.path ? sourceRevision(activePacket.path) || '' : '');
@@ -3516,10 +3532,9 @@ export async function runLocalAudit(
                 const duplicate=stagedPlans.some(entry=>entry.id===acceptedId ||
                   (entry.plan.path===action.path && entry.plan.query===action.query &&
                    entry.plan.answer==='solidity_sequence' &&
-                   entry.plan.hypothesis===plan.hypothesis &&
                    JSON.stringify(entry.plan.sequence)===JSON.stringify(parsedSeq.data)));
                 if(duplicate) {
-                  acceptError='Identical experiment already queued; propose a distinct source-backed hypothesis/sequence. No new experiment was registered.';
+                  acceptError='Identical executable experiment already queued; a different hypothesis label does not create a new transaction sequence. Use its observation or propose a genuinely distinct source-backed sequence. No new experiment was registered.';
                 } else {
                   stageLock.discover(acceptedId);
                   stagedPlans.push({id:acceptedId,plan});
