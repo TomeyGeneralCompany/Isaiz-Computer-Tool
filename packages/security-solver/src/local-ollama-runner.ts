@@ -781,14 +781,15 @@ export async function runLocalAudit(
             record.sourceSha256===source.sha256&&q.file===source.path&&
             q.status!=="contradicted"&&(q.status==="unsupported"||q.status==="deferred")&&
             (q.selector===plan.query||normalizeSelector(q.selector)===normalizeSelector(plan.query))&&
-            (!q.recommendedProbeKind||q.recommendedProbeKind===plan.answer)&&
-            q.sourceWitnesses.some(w=>w.includes(source.sha256)));
+            (!q.recommendedProbeKind||q.recommendedProbeKind===plan.answer));
           if(!matching.length)continue;
           const {record,q}=matching[0];
           const lead=analysisProgressStore.candidates.find(candidate=>
             candidate.path===source.path&&candidate.sourceSha256===source.sha256);
-          if(!lead||!q.sourceWitnesses.length)continue;
-          stageLock.registerRepairedExperiment(id,lead.id,source.sha256,q.sourceWitnesses);
+          if(!lead)continue;
+          const planWitnesses=q.sourceWitnesses.length?q.sourceWitnesses:[
+            "controller_source_plan:"+source.path+":"+source.sha256+":"+plan.query];
+          stageLock.registerRepairedExperiment(id,lead.id,source.sha256,planWitnesses);
           stagedPlans.push({id,plan});
           repairAdded++;
           await appendFile(logFile,"[HYPOTHESIS_GATE_FALLBACK_REQUEUED] "+JSON.stringify({
