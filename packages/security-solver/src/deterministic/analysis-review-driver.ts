@@ -114,7 +114,7 @@ export interface DeterministicAuditTurnInput {
   onAnalysisResult?: (result: DeterministicAnalysisResult) => void;
 }
 
-export export interface PreparedExperimentCandidate {
+export interface PreparedExperimentCandidate {
   id: string;
   hypothesisId?:string;
   path: string;
