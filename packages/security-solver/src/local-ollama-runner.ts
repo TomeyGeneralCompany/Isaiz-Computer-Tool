@@ -895,6 +895,22 @@ export async function runLocalAudit(
           (q.selector===entry.plan.query||normalizeSelector(q.selector)===normalizeSelector(entry.plan.query)));
         const matching=candidates.filter(({q})=>
           !q.recommendedProbeKind||q.recommendedProbeKind===entry.plan.answer);
+        // A controller's own import-resolved source trace is a separate
+        // hypothesis source. It may qualify an exact non-Solidity probe when
+        // the analysis queue contains no hypothesis for that target; it never
+        // overrides an unsupported, deferred, or contradicted queue result.
+        const tracedSourcePlan=matching.length===0
+          ?tracedCandidates.find(candidate=>candidate.path===entry.plan.path&&
+            candidate.selector===entry.plan.query&&candidate.kind===entry.plan.answer)
+          :undefined;
+        const controllerSourceQualified=!!tracedSourcePlan&&!!source&&
+          !entry.plan.path.endsWith(".sol")&&
+          /^[a-f0-9]{64}$/.test(source.sha256)&&source.content.length>0;
+        if(controllerSourceQualified)await appendFile(logFile,
+          "[HYPOTHESIS_GATE_CONTROLLER_SOURCE_QUALIFIED] "+JSON.stringify({
+            path:entry.plan.path,selector:entry.plan.query,probeKind:entry.plan.answer,
+            sourceSha256:source!.sha256,sourceWitness:tracedSourcePlan!.hypothesis,
+            analysisQueueHypotheses:0})+"\\n");
         const qualified=entry.plan.path.endsWith(".sol")
           ?entry.plan.answer==="solidity_sequence"&&matching.some(({record,q})=>{
             if(!record||q.status!=="supported")return false;
@@ -905,7 +921,7 @@ export async function runLocalAudit(
               ["test_constructed","test_completed"].includes(property.state)&&
               property.sourceWitnesses.some(w=>w.includes(qualifiedLead.sourceSha256)));
           })
-          :matching.some(({q})=>q.status==="supported"&&q.language!=="solidity");
+          :controllerSourceQualified||matching.some(({q})=>q.status==="supported"&&q.language!=="solidity");
         if(qualified)continue;
         stageLock.pruneUnqualifiedExperiment(entry.id,
           "no unique source-witnessed supported hypothesis qualifies this experiment plan");
