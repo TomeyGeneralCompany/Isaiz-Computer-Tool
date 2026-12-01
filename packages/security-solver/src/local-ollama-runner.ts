@@ -409,6 +409,7 @@ export async function runLocalAudit(
       throw new Error("ANALYSIS_BATCH_CONTROLLER_NOT_READY");
     const batch=analysisProgressStore.nextBatch(analysisBatchSize,analysisPerFileCap);
     if(!batch.length)return 0;
+    let modelEligible=0;
     for(const cand of batch){
       stageLock.registerAnalysisLead({
         id:cand.id,sourceCommit:cand.sourceCommit,sourceSha256:cand.sourceSha256,
@@ -420,25 +421,58 @@ export async function runLocalAudit(
         sourceEvidence:cand.sourceEvidence,sourceExcerpt:cand.sourceExcerpt,
         excerptStart:cand.excerptStart,truncated:cand.truncated,
       });
+      const result=analysisResults.get(cand.id);
+      const qualifications=result?.hypothesisQualifications||[];
+      const supported=qualifications.some(q=>q.status==="supported");
+      const persistedQualifications=qualifications.length?qualifications:[{
+        hypothesisId:cand.id,status:"deferred" as const,
+        reason:"No deterministic source-qualified hypothesis supports this lead.",
+        sourceWitnesses:[],
+      }];
+      analysisProgressStore.recordHypothesisQualifications(cand.id,persistedQualifications);
       await appendFile(logFile,"[ANALYSIS_LEAD_SELECTED] "+JSON.stringify({
         id:cand.id,path:cand.path,selector:cand.selector,
         sourceCommit:cand.sourceCommit,sourceSha256:cand.sourceSha256,
         sourceEvidence:cand.sourceEvidence,priority:cand.priority,
         staticLeadIds:cand.staticLeadIds,selectionReasons:cand.selectionReasons,
         batch:analysisProgressStore.processedBatches+1,
-      })+"\n");
+      })+"\\n");
+      if(!supported){
+        const reason=qualifications.length
+          ?qualifications.map(q=>q.reason).filter(Boolean).slice(0,4).join("; ")
+          :"No deterministic source-qualified hypothesis supports this lead.";
+        const hypothesis=qualifications.find(q=>q.statement)?.statement||
+          "No source-qualified supported hypothesis";
+        stageLock.recordLeadAssessment(cand.id,{kind:"assessed",
+          sourceEvidence:[cand.sourceEvidence.slice(0,300)],
+          hypothesis,disposition:"defer",
+          reason:("Hypothesis gate deferred lead before model proposal: "+reason).slice(0,680),
+        },"controller");
+        await appendFile(logFile,"[ANALYSIS_UNQUALIFIED_LEAD_PRUNED] "+JSON.stringify({
+          leadId:cand.id,path:cand.path,selector:cand.selector,
+          qualifications:qualifications.map(q=>({hypothesisId:q.hypothesisId,status:q.status,reason:q.reason})),
+          reason,
+        })+"\\n");
+        continue;
+      }
+      modelEligible++;
     }
-    analyzeModelPending=true;
-    analyzeTurnsRemaining=Math.max(analysisTurnBudget,batch.length+6);
-    analysisInventoryMeta.admittedCount+=batch.length;
+    analyzeModelPending=modelEligible>0;
+    if(!modelEligible){
+      await analysisProgressStore.save();
+      if(analysisProgressStore.remaining>0)return admitNextAnalysisBatch();
+      return 0;
+    }
+    analyzeTurnsRemaining=Math.max(analysisTurnBudget,modelEligible+6);
+    analysisInventoryMeta.admittedCount+=modelEligible;
     analysisInventoryMeta.queuedRemaining=analysisProgressStore.remaining;
     await analysisProgressStore.save();
     await appendFile(logFile,"[ANALYSIS_BATCH_STARTED] "+JSON.stringify({
-      batch:analysisProgressStore.processedBatches+1,
-      admitted:batch.length,queuedRemaining:analysisProgressStore.remaining,
+      batch:analysisProgressStore.processedBatches,
+      admitted:modelEligible,queuedRemaining:analysisProgressStore.remaining,
       turnsAvailable:analyzeTurnsRemaining,
-    })+"\n");
-    return batch.length;
+    })+"\\n");
+    return modelEligible;
   };
   // Reusable source-bound repair pass: never closes a lead without verifier evidence.
   const repairOutstandingLeadExperiments=async(phase:"initial"|"post-experiment"):Promise<number>=>{
