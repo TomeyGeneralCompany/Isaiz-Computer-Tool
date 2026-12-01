@@ -359,6 +359,12 @@ export function evaluateDeterministicAnalysisTurn(
     });
     const constructedExperiments=constructed.ok?constructed.experiments:
       constructed.partialExperiments||[];
+    for(const unresolved of constructed.ok?constructed.unresolved||[]:[]){
+      constructionUnresolvedCategories.push(unresolved.category);
+      const detail=`UNKNOWN_ASSERTION(${unresolved.category}): ${unresolved.reason}`;
+      constructionUnresolvedReasons.push(detail);
+      if(!unresolvedReasons.includes(detail))unresolvedReasons.push(detail);
+    }
     if(!constructed.ok){
       const cat = constructed.unresolvedCategory ? `(${constructed.unresolvedCategory})` : "";
       const detail = `${constructed.code}${cat}: ${constructed.detail}`;
@@ -457,7 +463,9 @@ export function driveDeterministicAuditTurn(
             cand.hypothesis,
             cand.sequence,
           ]);
-          return !existing.has(cand.id) && !existing.has(runnerId) && !existing.has(seqKey);
+          const executionKey = JSON.stringify([cand.path,cand.selector,cand.sequence]);
+          return !existing.has(cand.id) && !existing.has(runnerId) &&
+            !existing.has(seqKey) && !existing.has(executionKey);
         });
 
         if (freshCandidate) {
