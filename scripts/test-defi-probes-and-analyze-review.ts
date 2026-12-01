@@ -480,7 +480,7 @@ contract PlainVault {
         ],
         verifyPython: async (_path, fnName) =>
           JSON.stringify({
-            status: "observation_only",
+            status: "behavior_not_observed",
             behavior_observed: false,
             kind: "solidity_sequence",
             observations: { function: fnName, steps: [{ operation: "send", reverted: false, passed: true }] },
