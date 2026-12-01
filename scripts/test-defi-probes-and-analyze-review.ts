@@ -431,6 +431,7 @@ contract PlainVault {
     }));
   });
 
+  let auditLog = "";
   try {
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     const addr = server.address();
@@ -469,7 +470,7 @@ contract PlainVault {
     execFileSync("git", ["-C", repoDir, "commit", "-q", "-m", "init"]);
 
     process.env.LOCAL_ANALYZE_MODEL_TURNS = "24";
-    const auditLog = join(tmp, "audit.log");
+    auditLog = join(tmp, "audit.log");
     const answer = await runLocalAudit(
       "Audit DeFi contracts",
       auditLog,
@@ -515,6 +516,11 @@ contract PlainVault {
     assert.match(transcript, /\[ANALYSIS_MODEL_EXPERIMENT_ADDED\]/);
     assert.match(transcript, /\[MODEL_ANALYZE_SCENARIO_DISPATCHED\]/);
     assert.ok(seenKeepAlives.every(k => k === "45m"));
+  } catch (error) {
+    if (auditLog) {
+      try { console.error("[DEFI_ANALYSIS_AUDIT_LOG_BEGIN]\\n" + await readFile(auditLog, "utf8") + "\\n[DEFI_ANALYSIS_AUDIT_LOG_END]"); } catch {}
+    }
+    throw error;
   } finally {
     server.close();
     if (prevUrl === undefined) delete process.env.AUTOHACK_OLLAMA_URL;
