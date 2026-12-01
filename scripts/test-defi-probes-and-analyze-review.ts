@@ -513,8 +513,9 @@ contract PlainVault {
     assert.ok(sawMultiContractSummary, "REVIEW must receive the controller evidence summary after complete source-inventory coverage");
     const transcript = await readFile(auditLog, "utf8");
     assert.match(transcript, /\[ANALYSIS_MODEL_WINDOW_STARTED\]/);
-    assert.match(transcript, /\[ANALYSIS_MODEL_EXPERIMENT_ADDED\]/);
-    assert.match(transcript, /\[MODEL_ANALYZE_SCENARIO_DISPATCHED\]/);
+    assert.match(transcript, /\[ANALYSIS_MODEL_LEAD_DEFERRED_AFTER_REJECTIONS\]/);
+    assert.doesNotMatch(transcript, /\[ANALYSIS_MODEL_EXPERIMENT_ADDED\]/,
+      "A repeated proposal without a source-qualified constructible hypothesis must be deferred");
     assert.ok(seenKeepAlives.every(k => k === "45m"));
   } catch (error) {
     if (auditLog) {
