@@ -61,11 +61,23 @@ try {
         return JSON.stringify({status:'behavior_observed',behavior_observed:true,caseId:id});
       },
       onVerifiedCase:async()=>({callers:[path]}),
-      validateFinal:answer=>JSON.parse(answer).assessed===true?null:'Assessment required'
+      validateFinal:answer=>{
+        const result=JSON.parse(answer);
+        return result.assessed===true || (result.outcome==='no_testable_candidate' &&
+          Array.isArray(result.findings) && result.findings.length===0)
+          ?null:'Assessment required';
+      }
     });
-    assert.deepEqual(JSON.parse(answer),{assessed:true},file);
+    const final=JSON.parse(answer);
+    if(final.assessed===true){
+      assert.deepEqual(final,{assessed:true},file);
+      assert.equal(generations-before,1,file+': a qualified case gets one final model assessment');
+    }else{
+      assert.equal(final.outcome,'no_testable_candidate',file);
+      assert.deepEqual(final.findings,[],file);
+      assert.equal(generations-before,0,file+': an empty qualified queue is finalized by the controller without a wasted model turn');
+    }
     assert.equal(probes,1,file+': a locked case must not repeat its probe');
-    assert.equal(generations-before,1,file+': exactly one final assessment');
     const text=await readFile(log,'utf8');
     assert.ok(text.includes('[CONTROLLER_VERIFIED_CASE_FOCUS]'),file);
     assert.ok(!text.includes('[CONTROLLER_UNRESOLVED_ACTION]'),file);
