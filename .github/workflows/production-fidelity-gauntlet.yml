@@ -3,7 +3,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 on:
-  pull_request:
+  # Full production-fidelity gauntlet is an explicit diagnostic run.
+  # Pull requests use the targeted Level 6 four-language qualification workflow.
   workflow_dispatch:
     inputs:
       target_ref:
