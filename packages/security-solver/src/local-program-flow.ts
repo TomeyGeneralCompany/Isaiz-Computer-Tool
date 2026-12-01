@@ -282,10 +282,14 @@ export async function runLocalProgramHunt(program:SecurityProgram,signal?:AbortS
       const actualTotal=counts?Object.values(counts).reduce((a,b)=>a+b,0):experimentsSelected;
       const consistent=actualTotal===experimentsSelected;
       const sourceComplete=!!fullSourceIndex?.complete&&read===eligiblePaths.length;
-      const candidatesResolved=!!candidateCoverage && candidateCoverage.unresolvedIds.length===0 &&
+      const emptyInventoryComplete=analysisCertificate?.status==='complete' &&
+        analysisCertificate.selected===0 && experimentsSelected===0 &&
+        !candidateCoverage;
+      const candidatesResolved=emptyInventoryComplete || (!!candidateCoverage &&
+        candidateCoverage.unresolvedIds.length===0 &&
         candidateCoverage.total===candidateCoverage.experimentsCompleted+
           candidateCoverage.sourceUnavailable+candidateCoverage.terminalExhausted+
-          candidateCoverage.blocked;
+          candidateCoverage.blocked);
       const experimentComplete=sourceComplete&&consistent&&fixtureFailed===0&&unsupported===0&&
         observationOnly===0&&unresolved===0&&candidatesResolved;
       return {sourceIndexed:eligiblePaths.length,sourceRead:read,
@@ -1467,6 +1471,9 @@ Do not claim production testing, JavaScript execution, file access or other effe
       }
     }
     const inspectedFileCount=reads.inspectedPaths(eligiblePaths).length;
+    const verifiedEmptyInventory=analysisCertificate?.status==='complete' &&
+      analysisCertificate.selected===0 &&
+      (experimentLedger?.selected??0)===0 && !candidateCoverage;
     const fullIndexCoverageComplete=!focus && !session.blockedReason &&
       !!fullSourceIndex?.complete &&
       allowedUrls.length>0 &&
@@ -1474,7 +1481,7 @@ Do not claim production testing, JavaScript execution, file access or other effe
       !capabilities.some(c=>c.blocked) &&
       eligiblePaths.length>0 &&
       inspectedFileCount===eligiblePaths.length &&
-      session.completedProbes>0;
+      (session.completedProbes>0 || verifiedEmptyInventory);
     const inconclusiveProbes=[...session.cases.values()]
       .filter(record=>record.result.status==="observation_only").length;
     const experimentCoverageComplete=fullIndexCoverageComplete &&
