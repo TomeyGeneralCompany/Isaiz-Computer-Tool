@@ -885,7 +885,7 @@ export async function runLocalAudit(
             return !!lead&&record.properties.some(property=>
               property.id===q.hypothesisId&&property.experimentIds.includes(entry.id)&&
               ["test_constructed","test_completed"].includes(property.state)&&
-              property.sourceWitnesses.some(w=>w.includes(lead.sourceSha256));
+              property.sourceWitnesses.some(w=>w.includes(lead.sourceSha256)));
           })
           :matching.some(({q})=>q.status==="supported"&&q.language!=="solidity");
         if(qualified)continue;
