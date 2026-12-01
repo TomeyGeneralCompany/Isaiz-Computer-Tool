@@ -289,7 +289,7 @@ export function qualifyHypothesisSet(input:{
     minting:["mint_or_burn","foundry_invariant_violated","property_counterexample"],
     value_extraction:["value_transfer","taint_flow","symbolic_finding"],
     reinitialization:["initializer"],
-    access_control:["unguarded_mutation","symbolic_finding","property_counterexample"],
+    access_control:["auth_guard","unguarded_mutation","symbolic_finding","property_counterexample"],
     accounting_invariant:["state_write","foundry_property_held","property_counterexample"],
     relational_state:["state_write","entry_point","property_counterexample"],
     injection_html:["sink_html","property_counterexample"],
