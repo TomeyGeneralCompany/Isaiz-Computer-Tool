@@ -360,7 +360,7 @@ try {
   await writeFile(join(fixture,"Render.sol"),'pragma solidity ^0.8.20; contract Render { function render(string memory x) public pure returns(string memory) { return string.concat("<p>",x,"</p>"); }}');
   await writeFile(join(fixture,"Store.sol"),'pragma solidity ^0.8.20; contract Store { uint256 public value; constructor(uint256 initial) {value=initial;} function set(uint256 x) external {value=x;} }');
   await writeFile(join(fixture,"StoreCaller.sol"),'store.set(input);');
-  await writeFile(join(fixture,"caller.js"),'renderer.render(input);');
+  await writeFile(join(fixture,"caller.js"),"const renderer = require('./render.cjs');\\nrenderer.render(input);");
   await writeFile(join(fixture,"Caller.sol"),'renderer.render(input);');
   for(let i=0;i<35;i++)await writeFile(join(fixture,"incompatible_"+String(i).padStart(3,"0")+"_"+"x".repeat(100)+".sol"),"pragma solidity 0.6.0; contract Old {} ");
   execFileSync("git",["init","-q",fixture]);
