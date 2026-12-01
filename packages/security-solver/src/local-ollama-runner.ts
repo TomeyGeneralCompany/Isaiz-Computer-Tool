@@ -3616,35 +3616,69 @@ export async function runLocalAudit(
               else if(!parsedSeq.data.steps.some(step=>step.operation==='call'||(step.operation==='send'&&step.expectRevert===true)))
                 acceptError='Security experiment requires a source-derived call assertion or expected revert, not only exploratory observations.';
               else {
-                const plan={action:'plan_probe' as const,path:action.path,query:action.query,
-                  answer:'solidity_sequence',
-                  hypothesis:action.hypothesis!.slice(0,600),
-                  sequence:parsedSeq.data};
-                // Distinct property/sequence pairs are separate experiments,
-                // even when they exercise the same source-declared function.
-                const modelFingerprint=createHash('sha256').update(
-                  JSON.stringify([plan.hypothesis,parsedSeq.data])).digest('hex');
-                acceptedId=JSON.stringify([action.path,action.query,'solidity_sequence',modelFingerprint]);
-                const duplicate=stagedPlans.some(entry=>entry.id===acceptedId ||
-                  (entry.plan.path===action.path && entry.plan.query===action.query &&
-                   entry.plan.answer==='solidity_sequence' &&
-                   JSON.stringify(entry.plan.sequence)===JSON.stringify(parsedSeq.data)));
-                if(duplicate) {
-                  acceptError='Identical executable experiment already queued; a different hypothesis label does not create a new transaction sequence. Use its observation or propose a genuinely distinct source-backed sequence. No new experiment was registered.';
+                const sourceHypotheses=hypothesesForLead(action.path,action.query,
+                  proposedLead!.sourceEvidence);
+                const qualifications=deterministicProgramGraph
+                  ?qualifyHypothesisSet({graph:deterministicProgramGraph,
+                    sources:deterministicSourceSnapshots,
+                    hypotheses:sourceHypotheses,candidates:[]})
+                  :[];
+                const supportedIds=new Set(qualifications
+                  .filter(q=>q.status==='supported'&&
+                    (!q.recommendedProbeKind||q.recommendedProbeKind==='solidity_sequence'))
+                  .map(q=>q.hypothesisId));
+                const supported=sourceHypotheses.filter(h=>supportedIds.has(h.id)&&
+                  (!h.recommendedProbeKind||h.recommendedProbeKind==='solidity_sequence'));
+                const construction=supported.length?constructSolidityExperiments({
+                  repositoryCommit:proposedLead!.sourceCommit,
+                  targetPath:action.path,targetSelector:action.query,
+                  sources:deterministicSourceSnapshots,declarations:menu,
+                  staticLeads:limits.staticLeads||[],hypotheses:supported,
+                }):null;
+                const prepared=construction
+                  ?(construction.ok?construction.experiments[0]:
+                    construction.partialExperiments?.[0])
+                  :undefined;
+                if(!prepared){
+                  acceptError='No source-qualified constructible hypothesis supports this model experiment.';
                 } else {
-                  stageLock.discover(acceptedId);
-                  stagedPlans.push({id:acceptedId,plan});
-                  analyzeApprovedIds.add(acceptedId);
-                  stageLock.recordLeadAssessment(proposedLead!.id,{kind:'assessed',
-                    sourceEvidence:[proposedLead!.sourceEvidence],
-                    hypothesis:plan.hypothesis,disposition:'test',
-                    reason:'Accepted distinct source-derived assertion and schema-valid local experiment'},'model');
-                  // Accepted source-bound experiments replenish the batch
-                  // window; only malformed or rejected work consumes it.
-                  analyzeTurnsRemaining++;
-                  await appendFile(logFile,'[ANALYSIS_MODEL_EXPERIMENT_ADDED] '+JSON.stringify({
-                    leadId:proposedLead!.id,experimentId:acceptedId,path:action.path,
-                     selector:action.query,remainingTurns:analyzeTurnsRemaining})+'\n');
+                  // The model selects the lead; the controller owns the exact
+                  // source-witnessed property, setup, and executable sequence.
+                  const plan={action:'plan_probe' as const,path:prepared.path,
+                    query:prepared.selector,answer:'solidity_sequence',
+                    hypothesis:prepared.securityProperty,sequence:prepared.sequence};
+                  const modelFingerprint=createHash('sha256').update(
+                    JSON.stringify([prepared.hypothesisId,plan.hypothesis,plan.sequence]))
+                    .digest('hex');
+                  acceptedId=JSON.stringify([plan.path,plan.query,
+                    'solidity_sequence',modelFingerprint]);
+                  const duplicate=stagedPlans.some(entry=>entry.id===acceptedId ||
+                    (entry.plan.path===plan.path && entry.plan.query===plan.query &&
+                     entry.plan.answer==='solidity_sequence' &&
+                     JSON.stringify(entry.plan.sequence)===JSON.stringify(plan.sequence)));
+                  if(duplicate) {
+                    acceptError='Identical executable experiment already queued; a different hypothesis label does not create a new transaction sequence. Use its observation or propose a genuinely distinct source-backed sequence. No new experiment was registered.';
+                  } else {
+                    stageLock.discover(acceptedId);
+                    stagedPlans.push({id:acceptedId,plan});
+                    analyzeApprovedIds.add(acceptedId);
+                    analyzeExperimentLeadIds.set(acceptedId,proposedLead!.id);
+                    analyzePreparedExperiments.set(acceptedId,{...prepared,id:acceptedId});
+                    analysisProgressStore!.recordHypothesisQualifications(
+                      proposedLead!.id,qualifications);
+                    stageLock.recordLeadAssessment(proposedLead!.id,{kind:'assessed',
+                      sourceEvidence:[proposedLead!.sourceEvidence],
+                      hypothesis:plan.hypothesis,disposition:'test',
+                      reason:'Accepted controller-constructed source-qualified local experiment'},'model');
+                    // Accepted source-bound experiments replenish the batch
+                    // window; only malformed or rejected work consumes it.
+                    analyzeTurnsRemaining++;
+                    await appendFile(logFile,'[ANALYSIS_MODEL_EXPERIMENT_ADDED] '+
+                      JSON.stringify({leadId:proposedLead!.id,experimentId:acceptedId,
+                        path:plan.path,selector:plan.query,
+                        hypothesisId:prepared.hypothesisId,
+                        remainingTurns:analyzeTurnsRemaining})+'\n');
+                  }
                 }
               }
             } catch(error) {
