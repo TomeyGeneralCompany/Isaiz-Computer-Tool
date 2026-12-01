@@ -866,6 +866,7 @@ export async function runLocalAudit(
     return verified;
   };
   let hypothesisGateTracedCandidates:Awaited<ReturnType<typeof rankTracedSourceCandidates>>=[];
+  let controllerIndexedSourceSnapshots:SourceSnapshot[]=[];
   const closeAnalysis=async(status:'complete'|'partial',reason='')=>{
     if(!stageLock||stageLock.currentStage!=='ANALYZE')return;
     if(!analysisProgressStore)throw new Error("ANALYSIS_PROGRESS_STORE_MISSING");
@@ -876,7 +877,8 @@ export async function runLocalAudit(
         .flatMap(record=>(record.hypothesisQualifications||[]).map(q=>({record,q})));
       const normalizeSelector=(value:string)=>value.split(".").at(-1)||value;
       for(const entry of [...stagedPlans]){
-        const source=deterministicSourceSnapshots.find(snapshot=>snapshot.path===entry.plan.path);
+        const source=deterministicSourceSnapshots.find(snapshot=>snapshot.path===entry.plan.path)||
+          controllerIndexedSourceSnapshots.find(snapshot=>snapshot.path===entry.plan.path);
         const leadHypotheses=source?hypothesesForLead(entry.plan.path,entry.plan.query):[];
         const sourceQualifications=source&&deterministicProgramGraph
           ?qualifyHypothesisSet({graph:deterministicProgramGraph,
@@ -1413,10 +1415,12 @@ export async function runLocalAudit(
       const indexedPaths=[...new Set(limits.initialSourcePaths||[])].filter(path=>
         /^source-[0-9]+\/.+\.(?:sol|java|py|js|mjs|cjs)$/.test(path));
       const inventory=[];
+      controllerIndexedSourceSnapshots=[];
       for(const path of indexedPaths){
         const content=await readFile(await safePath(path),'utf8');
-        inventory.push({path,characters:content.length,
-          sha256:createHash('sha256').update(content).digest('hex')});
+        const sha256=createHash('sha256').update(content).digest('hex');
+        inventory.push({path,characters:content.length,sha256});
+        controllerIndexedSourceSnapshots.push({path,content,sha256});
       }
       stageLock.completeIndex(inventory);
       if(stageLock.auditPolicyRequired)
