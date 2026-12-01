@@ -983,40 +983,25 @@ export async function runLocalAudit(
     analysisProgressStore.processedBatches++;
     analysisInventoryMeta.queuedRemaining=analysisProgressStore.remaining;
     await analysisProgressStore.save();
-    // Update the human-readable inventory artifact after every batch. The
-    // initial snapshot alone would misleadingly report zero processed forever.
-    const inventorySnapshot={
-      totalCandidate    await pruneUnqualifiedHypothesisPlans();
-s been
-    // exhausted. Give every pending property a source-only full-graph repair
-    // attempt, without repeating an identical failed strategy across resumes.
-      // QUALIFICATION GATE: Solidity plans enter EXPERIMENT only when the
-    // immutable analysis ledger links them to a source-witnessed, constructible
-    // hypothesis. Off-queue and unsupported plans are pruned here; their
-    // hypothesis dispositions remain in the durable progress checkpoint.
-    for(const entry of [...stagedPlans]){
-      if(!entry.plan.path.endsWith(".sol")||entry.plan.answer!=="solidity_sequence")continue;
-      const lead=analysisProgressStore.candidates.find(candidate=>
-        candidate.path===entry.plan.path&&candidate.selector===entry.plan.query);
-      const record=lead?analysisProgressStore.records.get(lead.id):undefined;
-      const qualified=!!record?.properties.some(property=>
-        property.experimentIds.includes(entry.id)&&
-        ["test_constructed","test_completed"].includes(property.state)&&
-        property.sourceWitnesses.some(w=>w.includes(lead!.sourceSha256)));
-      if(qualified)continue;
-      stageLock.pruneUnqualifiedExperiment(entry.id,
-        "no source-witnessed constructible hypothesis in the completed analysis inventory");
-      stagedPlans.splice(stagedPlans.indexOf(entry),1);
-      await appendFile(logFile,"[HYPOTHESIS_GATE_PLAN_PRUNED] "+JSON.stringify({
-        experimentId:entry.id,path:entry.plan.path,query:entry.plan.query,
-        reason:"unqualified_or_outside_analysis_inventory"})+"\n");
+    const effectiveStatus=status==="complete"&&adapter!=="deterministic"&&
+      (analysisProgressStore.remaining>0||stageLock.analysisProgress.pendingIds.length>0)
+      ?"partial":status;
+    const effectiveReason=effectiveStatus==="partial"
+      ?(reason||"bounded_model_analysis_batch"):reason;
+    if(effectiveStatus!=="complete"){
+      await analysisProgressStore.save();
+      const partialCert=stageLock.analysisClosureCertificate("partial",effectiveReason);
+      limits.onAnalysisCertificate?.(partialCert);
+      await appendFile(logFile,"[ANALYSIS_SUSPENDED] "+JSON.stringify({
+        reason:effectiveReason,pendingIds:partialCert.pendingIds,
+        remainingInventory:analysisProgressStore.remaining,stagedPlans:stagedPlans.length})+"\\n");
+      throw new Error("ANALYSIS_INCOMPLETE_SUSPENDED: "+effectiveReason);
     }
+    await pruneUnqualifiedHypothesisPlans();
     await repairOutstandingLeadExperiments("initial");
     if(adapter==="deterministic")stageLock.assertAnalysisInventoryExhausted();
     limits.onCandidateCoverage?.(analysisProgressStore.counts);
     await appendFile(logFile,"[ANALYSIS_PROPERTY_PENDING] "+JSON.stringify(analysisProgressStore.counts)+"\n");
-    const effectiveStatus=status==="complete"&&adapter!=="deterministic"&&(analysisProgressStore.remaining>0||stageLock.analysisProgress.pendingIds.length>0)?"partial":status;
-    const effectiveReason=effectiveStatus==="partial"?(reason||"bounded_model_analysis_batch"):reason;
     if(effectiveStatus==="complete"&&stageLock.analysisProgress.pendingIds.length===0){
       try{stageLock.completeAnalysisBatch();}catch{}
     }
