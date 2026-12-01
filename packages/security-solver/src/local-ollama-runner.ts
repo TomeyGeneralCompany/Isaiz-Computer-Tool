@@ -768,6 +768,35 @@ export async function runLocalAudit(
         repairBlocked++;
       }
     }
+    if(phase==="post-experiment"&&stageLock.outcomeCounts.observed===0){
+      const normalizeSelector=(value:string)=>value.split(".").at(-1)||value;
+      const saved=[...analysisProgressStore.records.values()].flatMap(record=>
+        (record.hypothesisQualifications||[]).map(q=>({record,q})));
+      for(const source of deterministicSourceSnapshots.filter(snapshot=>
+        /\\.(?:py|java|js|mjs|cjs)$/.test(snapshot.path))){
+        for(const plan of controllerPolyglotPlans(source.path,source.content)){
+          const id=JSON.stringify([plan.path,plan.query,plan.answer]);
+          if(stagedPlans.some(entry=>entry.id===id)||stagedAttempted.has(id))continue;
+          const matching=saved.filter(({record,q})=>
+            record.sourceSha256===source.sha256&&q.file===source.path&&
+            q.status!=="contradicted"&&(q.status==="unsupported"||q.status==="deferred")&&
+            (q.selector===plan.query||normalizeSelector(q.selector)===normalizeSelector(plan.query))&&
+            (!q.recommendedProbeKind||q.recommendedProbeKind===plan.answer)&&
+            q.sourceWitnesses.some(w=>w.includes(source.sha256)));
+          if(matching.length!==1)continue;
+          const {record,q}=matching[0];
+          const lead=analysisProgressStore.candidates.find(candidate=>
+            candidate.path===source.path&&candidate.sourceSha256===source.sha256);
+          if(!lead||!q.sourceWitnesses.length)continue;
+          stageLock.registerRepairedExperiment(id,lead.id,source.sha256,q.sourceWitnesses);
+          stagedPlans.push({id,plan});
+          repairAdded++;
+          await appendFile(logFile,"[HYPOTHESIS_GATE_FALLBACK_REQUEUED] "+JSON.stringify({
+            experimentId:id,leadId:lead.id,path:source.path,query:plan.query,
+            hypothesisId:q.hypothesisId,priorStatus:q.status,sourceSha256:source.sha256})+"\\n");
+        }
+      }
+    }
     await analysisProgressStore.save();
     await appendFile(logFile,"[EXPERIMENT_REPAIR_RECONCILIATION] "+JSON.stringify({
       strategy:strategyBase,phase,examined:sourceRepairBatch.length,added:repairAdded,blocked:repairBlocked,
