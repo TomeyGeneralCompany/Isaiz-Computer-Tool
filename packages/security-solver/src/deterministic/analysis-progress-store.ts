@@ -41,6 +41,8 @@ export interface LeadExperimentCertificate {
 export interface PersistedHypothesisQualification {
   hypothesisId:string;status:"supported"|"unsupported"|"contradicted"|"deferred";
   reason:string;sourceWitnesses:string[];
+  file?:string;selector?:string;language?:string;category?:string;statement?:string;
+  recommendedProbeKind?:string;
 }
 export interface CandidateProgress {
   id:string; sourceCommit:string; sourceSha256:string;
