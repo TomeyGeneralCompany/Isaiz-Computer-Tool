@@ -399,7 +399,7 @@ contract PlainVault {
             result: {
               findings: [],
               outcome: "no_testable_candidate",
-              reason: "All executed probes were negative or observation_only across VaultA and VaultB.",
+              reason: "All source-bound experiments were negative across VaultA and VaultB.",
             },
           }),
         },
@@ -457,7 +457,7 @@ contract PlainVault {
     execFileSync("git", ["-C", repoDir, "add", "."]);
     execFileSync("git", ["-C", repoDir, "commit", "-q", "-m", "init"]);
 
-    process.env.LOCAL_ANALYZE_MODEL_TURNS = "1";
+    process.env.LOCAL_ANALYZE_MODEL_TURNS = "24";
     const auditLog = join(tmp, "audit.log");
     const answer = await runLocalAudit(
       "Audit DeFi contracts",
@@ -498,7 +498,7 @@ contract PlainVault {
     assert.equal(parsedAnswer.findings.length, 0);
     assert.ok(sawAnalyzeActionPrompt, "Bounded ANALYZE window must invoke model with discover_experiment");
     assert.ok(reviewCalls >= 1, "REVIEW stage must invoke the final-result model");
-    assert.ok(sawMultiContractSummary, "REVIEW must receive the controller evidence summary even with one executable experiment");
+    assert.ok(sawMultiContractSummary, "REVIEW must receive the controller evidence summary after complete source-inventory coverage");
     const transcript = await readFile(auditLog, "utf8");
     assert.match(transcript, /\[ANALYSIS_MODEL_WINDOW_STARTED\]/);
     assert.match(transcript, /\[ANALYSIS_MODEL_EXPERIMENT_ADDED\]/);
