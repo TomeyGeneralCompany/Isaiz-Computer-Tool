@@ -837,28 +837,35 @@ export async function runLocalAudit(
   const closeAnalysis=async(status:'complete'|'partial',reason='')=>{
     if(!stageLock||stageLock.currentStage!=='ANALYZE')return;
     if(!analysisProgressStore)throw new Error("ANALYSIS_PROGRESS_STORE_MISSING");
-    const pruneUnqualifiedSolidityPlans=async()=>{
+    const pruneUnqualifiedHypothesisPlans=async()=>{
       if(!stageLock||!analysisProgressStore||stageLock.currentStage!=="ANALYZE")
         throw new Error("HYPOTHESIS_QUALIFICATION_STAGE_REQUIRED");
-      // Solidity plans enter EXPERIMENT only when the immutable analysis
-      // ledger links them to a source-witnessed, constructible hypothesis.
-      // Unsupported plans are held in the durable checkpoint for fallback.
+      const allQualifications=[...analysisProgressStore.records.values()]
+        .flatMap(record=>(record.hypothesisQualifications||[]).map(q=>({record,q})));
+      const normalizeSelector=(value:string)=>value.split(".").at(-1)||value;
       for(const entry of [...stagedPlans]){
-        if(!entry.plan.path.endsWith(".sol")||entry.plan.answer!=="solidity_sequence")continue;
-        const lead=analysisProgressStore.candidates.find(candidate=>
-          candidate.path===entry.plan.path&&candidate.selector===entry.plan.query);
-        const record=lead?analysisProgressStore.records.get(lead.id):undefined;
-        const qualified=!!record?.properties.some(property=>
-          property.experimentIds.includes(entry.id)&&
-          ["test_constructed","test_completed"].includes(property.state)&&
-          property.sourceWitnesses.some(w=>w.includes(lead!.sourceSha256)));
+        const candidates=allQualifications.filter(({q})=>q.file===entry.plan.path&&
+          (q.selector===entry.plan.query||normalizeSelector(q.selector)===normalizeSelector(entry.plan.query)));
+        const matching=candidates.filter(({q})=>
+          !q.recommendedProbeKind||q.recommendedProbeKind===entry.plan.answer);
+        const qualified=matching.length===1&&matching[0].q.status==="supported"&&
+          (entry.plan.path.endsWith(".sol")
+            ?entry.plan.answer==="solidity_sequence"&&
+              (()=>{const {record,q}=matching[0];const lead=analysisProgressStore!.candidates.find(candidate=>
+                candidate.path===entry.plan.path&&candidate.sourceSha256===record.sourceSha256);
+                return !!lead&&record.properties.some(property=>
+                  property.id===q.hypothesisId&&property.experimentIds.includes(entry.id)&&
+                  ["test_constructed","test_completed"].includes(property.state)&&
+                  property.sourceWitnesses.some(w=>w.includes(lead.sourceSha256));})()
+            :matching[0].q.language!=="solidity");
         if(qualified)continue;
         stageLock.pruneUnqualifiedExperiment(entry.id,
-          "no source-witnessed constructible hypothesis in the completed analysis inventory");
+          "no unique source-witnessed supported hypothesis qualifies this experiment plan");
         stagedPlans.splice(stagedPlans.indexOf(entry),1);
         await appendFile(logFile,"[HYPOTHESIS_GATE_PLAN_PRUNED] "+JSON.stringify({
           experimentId:entry.id,path:entry.plan.path,query:entry.plan.query,
-          reason:"unqualified_or_outside_analysis_inventory"})+"\n");
+          reason:"unqualified_or_outside_analysis_inventory",
+          matchingHypotheses:matching.map(({q})=>({id:q.hypothesisId,status:q.status}))})+"\n");
       }
     };
     // An exhausted turn budget or missing analytical evidence is a suspended
@@ -872,7 +879,7 @@ export async function runLocalAudit(
         })+"\n");
         throw new Error("ANALYSIS_INCOMPLETE_SUSPENDED: "+reason);
       }
-      await pruneUnqualifiedSolidityPlans();
+      await pruneUnqualifiedHypothesisPlans();
       await repairOutstandingLeadExperiments("initial");
 
       limits.onCandidateCoverage?.(analysisProgressStore.counts);
@@ -968,7 +975,7 @@ export async function runLocalAudit(
     // Update the human-readable inventory artifact after every batch. The
     // initial snapshot alone would misleadingly report zero processed forever.
     const inventorySnapshot={
-      totalCandidate    await pruneUnqualifiedSolidityPlans();
+      totalCandidate    await pruneUnqualifiedHypothesisPlans();
 s been
     // exhausted. Give every pending property a source-only full-graph repair
     // attempt, without repeating an identical failed strategy across resumes.
