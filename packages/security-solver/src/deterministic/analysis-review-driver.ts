@@ -145,6 +145,9 @@ export interface ConstructionFeasibility {
 export type HypothesisGateStatus="supported"|"unsupported"|"contradicted"|"deferred";
 export interface HypothesisQualification {
   hypothesisId:string;status:HypothesisGateStatus;reason:string;sourceWitnesses:string[];
+  file:string;selector:string;language:SecurityHypothesis["language"];
+  category:SecurityHypothesis["category"];statement:string;
+  recommendedProbeKind?:SecurityHypothesis["recommendedProbeKind"];
 }
 
 export interface DeterministicAnalysisResult {
@@ -297,6 +300,8 @@ function qualifyHypothesisSet(input:{
     static_triage:["static_finding"],
   };
   return input.hypotheses.map(h=>{
+    const qualificationIdentity={file:h.file,selector:h.selector,language:h.language,
+      category:h.category,statement:h.statement,recommendedProbeKind:h.recommendedProbeKind};
     const snapshot=input.sources.find(source=>source.path===h.file);
     const facts=input.graph.byFile.get(h.file)?.facts||[];
     const sourceLines=snapshot?.content.split(/\r?\n/)||[];
@@ -309,10 +314,10 @@ function qualifyHypothesisSet(input:{
     const refuted=facts.some(f=>f.kind==="smt_unsat_guard"&&
       (!f.symbol||f.symbol===h.selector||f.symbol.endsWith("."+h.selector)||
        h.selector.endsWith("."+f.symbol)));
-    if(refuted)return {hypothesisId:h.id,status:"contradicted" as const,
+    if(refuted)return {...qualificationIdentity,hypothesisId:h.id,status:"contradicted" as const,
       reason:"Source-linked SMT evidence refuted the hypothesis guard.",
       sourceWitnesses};
-    if(!snapshot||!matching.length)return {hypothesisId:h.id,status:"unsupported" as const,
+    if(!snapshot||!matching.length)return {...qualificationIdentity,hypothesisId:h.id,status:"unsupported" as const,
       reason:"No current, source-revision-bound witness supports this hypothesis.",
       sourceWitnesses};
     const categorySupported=h.relational
@@ -325,11 +330,11 @@ function qualifyHypothesisSet(input:{
       sourceWitnesses};
     const constructed=input.candidates.some(c=>c.hypothesisId===h.id&&
       c.witnesses.some(w=>w.path===h.file&&w.sourceSha256===snapshot.sha256));
-    if(constructed||h.language!=="solidity")return {hypothesisId:h.id,status:"supported" as const,
+    if(constructed||h.language!=="solidity")return {...qualificationIdentity,hypothesisId:h.id,status:"supported" as const,
       reason:constructed?"Category-matched source evidence is bound to a constructible experiment.":
         "Category-matched source evidence is qualified for the language-specific verifier.",
       sourceWitnesses};
-    return {hypothesisId:h.id,status:"deferred" as const,
+    return {...qualificationIdentity,hypothesisId:h.id,status:"deferred" as const,
       reason:"Source evidence supports investigation, but no source-bound Solidity experiment was constructible in the primary pass.",
       sourceWitnesses};
   });
