@@ -324,7 +324,6 @@ export async function runLocalAudit(
   const sourceTotals=new Map<string,number>();
   let stageLock:ControllerStageLock|null=null;
   const stagedPlans:Array<{id:string;plan:{action:'plan_probe';path:string;query:string;answer:string;hypothesis:string;sequence?:unknown}}>=[];
-  const controllerOwnedPlanIds=new Set<string>();
   const stagedAttempted=new Set<string>();
   let activeStageCandidate:string|null=null;
   const activeStagedPlanMatches=(path:string,query:string,kind:string,sequence?:unknown)=>{
@@ -900,14 +899,18 @@ export async function runLocalAudit(
         // hypothesis source. It may qualify an exact non-Solidity probe when
         // the analysis queue contains no hypothesis for that target; it never
         // overrides an unsupported, deferred, or contradicted queue result.
-        const controllerSourceQualified=matching.length===0&&
-          controllerOwnedPlanIds.has(entry.id)&&!!source&&
+        const tracedPlans=matching.length===0&&source&&
           !entry.plan.path.endsWith(".sol")&&
-          /^[a-f0-9]{64}$/.test(source.sha256)&&source.content.length>0;
+          /^[a-f0-9]{64}$/.test(source.sha256)&&source.content.length>0
+            ?await rankTracedSourceCandidates(root,[entry.plan.path]):[];
+        const tracedSourcePlan=tracedPlans.find(candidate=>
+          candidate.path===entry.plan.path&&candidate.selector===entry.plan.query&&
+          candidate.kind===entry.plan.answer);
+        const controllerSourceQualified=!!tracedSourcePlan;
         if(controllerSourceQualified)await appendFile(logFile,
           "[HYPOTHESIS_GATE_CONTROLLER_SOURCE_QUALIFIED] "+JSON.stringify({
             path:entry.plan.path,selector:entry.plan.query,probeKind:entry.plan.answer,
-            sourceSha256:source!.sha256,sourceWitness:"controller-generated source plan",
+            sourceSha256:source!.sha256,sourceWitness:tracedSourcePlan!.hypothesis,
             analysisQueueHypotheses:0})+"\\n");
         const qualified=entry.plan.path.endsWith(".sol")
           ?entry.plan.answer==="solidity_sequence"&&matching.some(({record,q})=>{
@@ -1745,7 +1748,6 @@ export async function runLocalAudit(
                 if(!stagedPlans.some(x=>x.id===id)){
                   stageLock.discover(id);stagedPlans.push({id,plan});
                 }
-                controllerOwnedPlanIds.add(id);
               }
             }
           }catch(error){
