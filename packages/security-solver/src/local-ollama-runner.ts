@@ -983,7 +983,7 @@ export async function runLocalAudit(
     analysisProgressStore.processedBatches++;
     analysisInventoryMeta.queuedRemaining=analysisProgressStore.remaining;
     await analysisProgressStore.save();
-    const emptyAnalyzedInventory=analysisProgressStore.records.size===0&&
+    const emptyAnalyzedInventory=stageLock.analysisLeads.length===0&&
       stageLock.analysisProgress.pendingIds.length===0&&stagedPlans.length===0;
     const effectiveStatus=emptyAnalyzedInventory?"complete":
       status==="complete"&&adapter!=="deterministic"&&
