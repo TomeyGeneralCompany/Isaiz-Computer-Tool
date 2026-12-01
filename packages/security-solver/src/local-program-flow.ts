@@ -1129,16 +1129,10 @@ Do not claim production testing, JavaScript execution, file access or other effe
                     }
                   }catch{}
                 }
-                const eligible=sites.filter(site=>{
-                  if(!site.qualified)return false;
-                  const lines=site.code.split(/\r?\n/);
-                  const before=lines.slice(0,site.line).join('\n');
-                  const after=lines.slice(site.line-1).join('\n');
-                  const requestInput=/\b(?:parse_qs|urlsplit|request|req|query|params?|args|body)\b/i.test(before);
-                  const htmlResponse=/content-type[\s\S]{0,120}text\/html|(?:wfile|response|res)\s*\.\s*(?:write|send|end)\s*\(/i.test(after);
-                  const encoder=/\b(?:html\.escape|escape_html|escapeHtml|sanitize(?:Html)?|bleach\.clean|htmlspecialchars|encodeForHTML|MarkupSafe)\b/i.test(site.code);
-                  return requestInput&&htmlResponse&&!encoder;
-                });
+                // A unique, inspected call site establishes that the observed
+                // renderer is invoked. It does not establish attacker control;
+                // leave that judgment to the independent reviewer.
+                const eligible=sites.filter(site=>site.qualified);
                 if(eligible.length===1){
                   const site=eligible[0];
                   const narrative=controllerReportNarrative({kind:record.spec.kind,
@@ -1146,7 +1140,7 @@ Do not claim production testing, JavaScript execution, file access or other effe
                     callerFile:site.file,callerLine:site.line,behaviorObserved:true});
                   (recovered as {findings:any[]}).findings.push({
                     caseId,severity:'medium',confidence:0.72,
-                    ratingReason:'The isolated verifier observed HTML reflection. One inspected caller passes request-derived input to that renderer and writes its result to an HTML response; no recognized contextual encoder appears in the inspected response path. Independent review must assess reportability.',
+                    ratingReason:'The isolated verifier observed unescaped HTML output, and one uniquely inspected source caller invokes the renderer. This caller establishes reachability only; it does not by itself establish attacker control. Independent review must assess reportability and impact.',
                     title:narrative.title,impact:narrative.impact,
                     callerFile:site.file,callerLine:site.line,reachability:'caller',
                     falsification:narrative.falsification,
