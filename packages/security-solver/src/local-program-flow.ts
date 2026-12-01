@@ -284,7 +284,8 @@ export async function runLocalProgramHunt(program:SecurityProgram,signal?:AbortS
       const sourceComplete=!!fullSourceIndex?.complete&&read===eligiblePaths.length;
       const emptyInventoryComplete=analysisCertificate?.status==='complete' &&
         analysisCertificate.selected===0 && experimentsSelected===0 &&
-        !candidateCoverage;
+        (!candidateCoverage || (candidateCoverage.total===0 &&
+          candidateCoverage.unresolvedIds.length===0));
       const candidatesResolved=emptyInventoryComplete || (!!candidateCoverage &&
         candidateCoverage.unresolvedIds.length===0 &&
         candidateCoverage.total===candidateCoverage.experimentsCompleted+
@@ -1473,7 +1474,9 @@ Do not claim production testing, JavaScript execution, file access or other effe
     const inspectedFileCount=reads.inspectedPaths(eligiblePaths).length;
     const verifiedEmptyInventory=analysisCertificate?.status==='complete' &&
       analysisCertificate.selected===0 &&
-      (experimentLedger?.selected??0)===0 && !candidateCoverage;
+      (experimentLedger?.selected??0)===0 &&
+      (!candidateCoverage || (candidateCoverage.total===0 &&
+        candidateCoverage.unresolvedIds.length===0));
     const fullIndexCoverageComplete=!focus && !session.blockedReason &&
       !!fullSourceIndex?.complete &&
       allowedUrls.length>0 &&
