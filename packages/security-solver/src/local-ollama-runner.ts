@@ -2168,7 +2168,7 @@ export async function runLocalAudit(
           await appendFile(logFile,'[STAGE_UNLOCK] EXPERIMENT -> REVIEW\n');
           continue;
         }
-        stageLock.completeExperiments(adapter==="deterministic"?certificate:undefined);
+        stageLock.completeExperiments(certificate);
         limits.onExperimentLedger?.({selected:stageLock.candidateCount,
           resolved:stageLock.completedCount,outcomes:stageLock.outcomeCounts});
         await appendFile(logFile,'[EXPERIMENT_COMPLETE] '+
