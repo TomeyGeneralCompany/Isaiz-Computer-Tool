@@ -299,13 +299,11 @@ function qualifyHypothesisSet(input:{
   return input.hypotheses.map(h=>{
     const snapshot=input.sources.find(source=>source.path===h.file);
     const facts=input.graph.byFile.get(h.file)?.facts||[];
-    const matching=h.witnesses.filter(w=>{
-      const sourceFact=facts.some(f=>f.line===w.line&&f.kind===w.factKind&&
-        f.symbol===w.symbol&&f.detail===w.detail);
-      if(!snapshot||w.line<1||!sourceFact)return false;
-      const lineStart=snapshot.content.split("\n").slice(0,w.line-1).join("\n").length;
-      return lineStart<snapshot.content.length||w.line===1;
-    });
+    const sourceLines=snapshot?.content.split(/\r?\n/)||[];
+    const matching=h.witnesses.filter(w=>
+      !!snapshot&&Number.isSafeInteger(w.line)&&w.line>=1&&w.line<=sourceLines.length&&
+      facts.some(f=>f.line===w.line&&f.kind===w.factKind&&
+        f.symbol===w.symbol&&f.detail===w.detail));
     const sourceWitnesses=matching.map(w=>
       [w.file,snapshot!.sha256,w.line,w.symbol||"",w.factKind].join(":"));
     const refuted=facts.some(f=>f.kind==="smt_unsat_guard"&&
