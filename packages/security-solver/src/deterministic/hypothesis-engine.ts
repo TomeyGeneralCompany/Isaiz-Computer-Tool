@@ -174,19 +174,6 @@ function isAccountingStateVar(
   );
 }
 
-function classifyRelationalProperty(
-  stateVars: readonly string[],
-  stateVarSymbols?: ReadonlyMap<string, ProgramSymbol>,
-): RelationalPropertyKind {
-  const accountingVars = stateVars.filter((v) => isAccountingStateVar(v, stateVarSymbols));
-  if (accountingVars.some((v) => INTEREST_STATE_RE.test(v))) return "interest-accrual";
-  if (accountingVars.some((v) => SHARE_STATE_RE.test(v))) return "share-accounting";
-  if (accountingVars.some((v) => SUPPLY_STATE_RE.test(v))) return "supply-accounting";
-  if (accountingVars.some((v) => CONSERVATION_STATE_RE.test(v))) return "conservation";
-  if (stateVars.some((v) => ROLE_STATE_RE.test(v))) return "authorization-chain";
-  return "state-coupling";
-}
-
 function isFinancialRelationalKind(kind: RelationalPropertyKind): boolean {
   return (
     kind === "conservation" ||
@@ -420,39 +407,35 @@ export function generateRelationalHypotheses(graph: ProgramFactsGraph): Relation
     const nonConfigDeps = rawStateDeps.filter(
       (v) => !CONFIG_OR_ADDRESS_STATE_RE.test(v) && !isNonNumericAddressOrConfigType(v, stateVarSymbols),
     );
-    let propertyKind = classifyRelationalProperty(rawStateDeps, stateVarSymbols);
-    // A source-witnessed arithmetic mutation of a numeric or mapping state
-    // variable is accounting evidence even when the author chose a domain-
-    // specific name outside the controller's conventional name dictionary.
-    if(propertyKind==="state-coupling"&&sourceArithmeticDeps.length)
-      propertyKind="conservation";
-    const isFinancial = isFinancialRelationalKind(propertyKind);
-
-    // Do not elevate ordinary configuration/address references (e.g. initialize + withdraw
-    // sharing `stablecoin`, `lendingPool`, or `vault`) into accounting invariants.
-    if (isFinancial) {
-      if (accountingDeps.length === 0) continue;
-      if (INITIALIZER_FN_RE.test(pair.a) || INITIALIZER_FN_RE.test(pair.b)) continue;
-      if (CONFIG_SETTER_FN_RE.test(pair.a) && CONFIG_SETTER_FN_RE.test(pair.b)) continue;
-    } else if (propertyKind === "authorization-chain") {
-      if (roleDeps.length === 0) continue;
-    } else {
-      // Pure config/address coupling without accounting or role state is not a relational
-      // accounting invariant; skip even if one function happens to perform a token transfer.
-      if (nonConfigDeps.length === 0) continue;
-      if (INITIALIZER_FN_RE.test(pair.a) || INITIALIZER_FN_RE.test(pair.b)) continue;
-      const hasValueFlow = valueFlowFns.has(pair.a) || valueFlowFns.has(pair.b);
-      if (!hasValueFlow) continue;
+    const entryList = pair.ordered ? [pair.a, pair.b] : [pair.a, pair.b].sort();
+    const propertyVariants:Array<{propertyKind:RelationalPropertyKind;stateDeps:string[]}> = [];
+    const financialGroups:Array<{kind:RelationalPropertyKind;pattern:RegExp}> = [
+      {kind:"conservation",pattern:CONSERVATION_STATE_RE},
+      {kind:"supply-accounting",pattern:SUPPLY_STATE_RE},
+      {kind:"share-accounting",pattern:SHARE_STATE_RE},
+      {kind:"interest-accrual",pattern:INTEREST_STATE_RE},
+    ];
+    // A single entrypoint pair may support several independent properties.
+    // Preserve each one so interest state cannot hide balance or supply accounting.
+    if (!INITIALIZER_FN_RE.test(pair.a) && !INITIALIZER_FN_RE.test(pair.b) &&
+        !(CONFIG_SETTER_FN_RE.test(pair.a) && CONFIG_SETTER_FN_RE.test(pair.b))) {
+      for(const group of financialGroups){
+        const stateDeps=accountingDeps.filter(v=>group.pattern.test(v)||
+          (group.kind==="conservation"&&sourceArithmeticDeps.includes(v)));
+        if(stateDeps.length)propertyVariants.push({propertyKind:group.kind,stateDeps:[...new Set(stateDeps)].sort()});
+      }
+    }
+    if(roleDeps.length)propertyVariants.push({propertyKind:"authorization-chain",stateDeps:roleDeps});
+    if(!propertyVariants.length){
+      // Pure config/address coupling is not a relational property. State
+      // coupling requires non-config state plus value flow.
+      if(nonConfigDeps.length===0||INITIALIZER_FN_RE.test(pair.a)||INITIALIZER_FN_RE.test(pair.b))continue;
+      if(!(valueFlowFns.has(pair.a)||valueFlowFns.has(pair.b)))continue;
+      propertyVariants.push({propertyKind:"state-coupling",stateDeps:nonConfigDeps});
     }
 
-    const stateDeps = isFinancial
-      ? accountingDeps
-      : propertyKind === "authorization-chain"
-        ? roleDeps
-        : nonConfigDeps;
-
-    const entryList = pair.ordered ? [pair.a, pair.b] : [pair.a, pair.b].sort();
-    const id = relationalId(pair.file, entryList, stateDeps, propertyKind);
+    for(const {propertyKind,stateDeps} of propertyVariants){
+      const id = relationalId(pair.file, entryList, stateDeps, propertyKind);
     if (seen.has(id)) continue;
     seen.add(id);
 
@@ -526,6 +509,7 @@ export function generateRelationalHypotheses(graph: ProgramFactsGraph): Relation
       unrelatedUnresolvedCalls: [...new Set(unrelatedUnresolvedCalls)].sort(),
       unresolvedPrerequisites,
     });
+    }
   }
 
   results.sort(
@@ -875,7 +859,7 @@ export function generateHypotheses(graph: ProgramFactsGraph): SecurityHypothesis
         line: epWitness?.line || 1,
         selector: ep,
         category,
-        priority: isFinancial ? (ready ? 91 : 76) : (ready ? 84 : 64),
+        priority: isFinancial ? (ready ? 91 : 96) : (ready ? 84 : 64),
         disposition: ready ? "ready_for_experiment" : "needs_deeper_analysis",
         statement: rel.expectedRelation,
         falsification: `Execute ordered sequence [${rel.entrypoints.join(" -> ")}] observing [${rel.requiredObservations.join(", ") || rel.stateDependencies.join(", ")}]; falsified if post-state satisfies the expected accounting/authorization relation.`,
