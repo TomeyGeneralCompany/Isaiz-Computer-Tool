@@ -345,7 +345,9 @@ contract PlainVault {
       assert.equal(payload.format?.properties?.result, undefined, "ANALYZE format must omit final result schema");
       assert.ok(Array.isArray(payload.format?.properties?.leadId?.enum) && payload.format.properties.leadId.enum.length === 1,
         "ANALYZE format must pin leadId to exact pending enum instead of 64-char regex");
-      const packetText=payload.messages.map((m:any)=>String(m.content||'')).join('\n');
+      // Earlier turns remain in the transcript, but their lead IDs are no longer actionable.
+      // Read the newest bounded packet so this fixture follows the controller's current enum.
+      const packetText=String(payload.messages?.at(-1)?.content||'');
       const leadIdMatch=packetText.match(/"id":"([a-f0-9]{64})","path":"(source-[^"]+\.sol)","selector":"([^"]+)"/);
       assert.ok(leadIdMatch,'A model action must be scoped to a source-hashed lead packet');
       const [,leadId,leadPath,selector]=leadIdMatch;
