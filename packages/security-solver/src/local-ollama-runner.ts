@@ -898,36 +898,17 @@ export async function runLocalAudit(
           matchingHypotheses:matching.map(({q})=>({id:q.hypothesisId,status:q.status}))})+"\n");
       }
     };
-    // An exhausted turn budget or missing analytical evidence is a suspended
-    // investigation, never a successful REPORT with abandoned candidates.
+    // No plan crosses the hypothesis gate from a partial analysis inventory.
+    // Persist the exact frontier and resume analysis before EXPERIMENT can open.
     if(status!=="complete"){
       await analysisProgressStore.save();
-      if(adapter==="deterministic"){
-        await appendFile(logFile,"[ANALYSIS_SUSPENDED] "+JSON.stringify({
-          reason,pendingIds:stageLock.analysisProgress.pendingIds,
-          remainingInventory:analysisProgressStore.remaining,
-        })+"\n");
-        throw new Error("ANALYSIS_INCOMPLETE_SUSPENDED: "+reason);
-      }
-      await pruneUnqualifiedHypothesisPlans();
-      await repairOutstandingLeadExperiments("initial");
-
-      limits.onCandidateCoverage?.(analysisProgressStore.counts);
-      const partialCert=stageLock.analysisClosureCertificate("partial",reason||"model_analysis_partial");
-      stageLock.completeAnalysis("partial",reason||"model_analysis_partial");
+      const partialCert=stageLock.analysisClosureCertificate("partial",reason||"analysis_incomplete");
       limits.onAnalysisCertificate?.(partialCert);
-      analyzeModelPending=false;analyzeTurnsRemaining=0;
-      await appendFile(logFile,"[ANALYSIS_COMPLETE] "+JSON.stringify({
-        ...partialCert,batchCoverage:"partial",inventoryCoverage:"partial",
-        inventoryTotal:analysisProgressStore.records.size,
-        admittedCount:analysisProgressStore.assessed,
-        queuedRemaining:analysisProgressStore.remaining,
-        blockedCount:analysisInventoryMeta.blockedCount,
-        candidates:stageLock.candidateCount,modelAdded:analyzeApprovedIds.size,
-        processedBatches:analysisProgressStore.processedBatches,
-      })+"\n");
-      await appendFile(logFile,"[STAGE_UNLOCK] ANALYZE -> EXPERIMENT\n");
-      return;
+      await appendFile(logFile,"[ANALYSIS_SUSPENDED] "+JSON.stringify({
+        reason:reason||"analysis_incomplete",pendingIds:partialCert.pendingIds,
+        remainingInventory:analysisProgressStore.remaining,
+        stagedPlans:stagedPlans.length})+"\n");
+      throw new Error("ANALYSIS_INCOMPLETE_SUSPENDED: "+(reason||"analysis_incomplete"));
     }
     if(adapter==="deterministic")stageLock.completeAnalysisBatch();
     for(const lead of stageLock.analysisLeads){
