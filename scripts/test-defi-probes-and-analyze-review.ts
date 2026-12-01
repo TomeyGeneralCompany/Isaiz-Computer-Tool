@@ -508,14 +508,15 @@ contract PlainVault {
 
     const parsedAnswer = JSON.parse(answer);
     assert.equal(parsedAnswer.findings.length, 0);
-    assert.ok(sawAnalyzeActionPrompt, "Bounded ANALYZE window must invoke model with discover_experiment");
+    assert.equal(sawAnalyzeActionPrompt, false,
+      "Unsupported hypotheses must be pruned before the model receives an ANALYZE proposal turn");
     assert.ok(reviewCalls >= 1, "REVIEW stage must invoke the final-result model");
     assert.ok(sawMultiContractSummary, "REVIEW must receive the controller evidence summary after complete source-inventory coverage");
     const transcript = await readFile(auditLog, "utf8");
-    assert.match(transcript, /\[ANALYSIS_MODEL_WINDOW_STARTED\]/);
-    assert.match(transcript, /\[ANALYSIS_MODEL_LEAD_DEFERRED_AFTER_REJECTIONS\]/);
+    assert.match(transcript, /\[ANALYSIS_UNQUALIFIED_LEAD_PRUNED\]/);
+    assert.doesNotMatch(transcript, /\[ANALYSIS_MODEL_WINDOW_STARTED\]/);
     assert.doesNotMatch(transcript, /\[ANALYSIS_MODEL_EXPERIMENT_ADDED\]/,
-      "A repeated proposal without a source-qualified constructible hypothesis must be deferred");
+      "Unsupported hypotheses must never be offered or admitted as experiments");
     assert.ok(seenKeepAlives.every(k => k === "45m"));
   } catch (error) {
     if (auditLog) {
