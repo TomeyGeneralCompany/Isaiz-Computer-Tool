@@ -77,9 +77,13 @@ try {
       assert.deepEqual(final.findings,[],file);
       assert.equal(generations-before,0,file+': an empty qualified queue is finalized by the controller without a wasted model turn');
     }
-    assert.equal(probes,1,file+': a locked case must not repeat its probe');
+    if(final.assessed===true){
+      assert.equal(probes,1,file+': a qualified locked case must run its verifier exactly once');
+    }else{
+      assert.equal(probes,0,file+': a lead rejected by the qualification gate must not reach the verifier');
+    }
     const text=await readFile(log,'utf8');
-    assert.ok(text.includes('[CONTROLLER_VERIFIED_CASE_FOCUS]'),file);
+    if(final.assessed===true)assert.ok(text.includes('[CONTROLLER_VERIFIED_CASE_FOCUS]'),file);
     assert.ok(!text.includes('[CONTROLLER_UNRESOLVED_ACTION]'),file);
     // Anchored parsers consume controller events as individual physical lines.
     assert.ok(text.split('\n').some(line=>line.startsWith('[CONTROLLER_OWNED_ACTION]')),file);
