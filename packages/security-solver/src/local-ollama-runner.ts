@@ -498,8 +498,20 @@ export async function runLocalAudit(
         repairBlocked++;
         continue;
       }
-      const leadHypotheses=analysisResults.get(lead.id)?.decision.matchedHypotheses||
+      let leadHypotheses=analysisResults.get(lead.id)?.decision.matchedHypotheses||
         hypothesesForLead(lead.path,lead.selector,lead.sourceEvidence);
+      const savedQualifications=record.hypothesisQualifications||[];
+      const revisitDeferred=phase==="post-experiment"&&stageLock.outcomeCounts.observed===0;
+      if(savedQualifications.length){
+        const byId=new Map(savedQualifications.map(q=>[q.hypothesisId,q]));
+        leadHypotheses=leadHypotheses.filter(h=>{
+          const q=byId.get(h.id);
+          if(!q)return false;
+          return q.status==="supported"||
+            (revisitDeferred&&(q.status==="unsupported"||q.status==="deferred"));
+        });
+        if(!leadHypotheses.length)continue;
+      }
       const constructFixtureSlice=(checkpoint?:FixtureSearchCheckpoint)=>constructSolidityExperiments({
           repositoryCommit:lead.sourceCommit,targetPath:lead.path,
           targetSelector:lead.selector,sources:deterministicSourceSnapshots,
@@ -836,7 +848,28 @@ export async function runLocalAudit(
         })+"\n");
         throw new Error("ANALYSIS_INCOMPLETE_SUSPENDED: "+reason);
       }
-      await repairOutstandingLeadExperiments("initial");
+      // QUALIFICATION GATE: Solidity plans enter EXPERIMENT only when the
+    // immutable analysis ledger links them to a source-witnessed, constructible
+    // hypothesis. Off-queue and unsupported plans are pruned here; their
+    // hypothesis dispositions remain in the durable progress checkpoint.
+    for(const entry of [...stagedPlans]){
+      if(!entry.plan.path.endsWith(".sol")||entry.plan.answer!=="solidity_sequence")continue;
+      const lead=analysisProgressStore.candidates.find(candidate=>
+        candidate.path===entry.plan.path&&candidate.selector===entry.plan.query);
+      const record=lead?analysisProgressStore.records.get(lead.id):undefined;
+      const qualified=!!record?.properties.some(property=>
+        property.experimentIds.includes(entry.id)&&
+        ["test_constructed","test_completed"].includes(property.state)&&
+        property.sourceWitnesses.some(w=>w.includes(lead!.sourceSha256)));
+      if(qualified)continue;
+      stageLock.pruneUnqualifiedExperiment(entry.id,
+        "no source-witnessed constructible hypothesis in the completed analysis inventory");
+      stagedPlans.splice(stagedPlans.indexOf(entry),1);
+      await appendFile(logFile,"[HYPOTHESIS_GATE_PLAN_PRUNED] "+JSON.stringify({
+        experimentId:entry.id,path:entry.plan.path,query:entry.plan.query,
+        reason:"unqualified_or_outside_analysis_inventory"})+"\n");
+    }
+    await repairOutstandingLeadExperiments("initial");
       limits.onCandidateCoverage?.(analysisProgressStore.counts);
       const partialCert=stageLock.analysisClosureCertificate("partial",reason||"model_analysis_partial");
       stageLock.completeAnalysis("partial",reason||"model_analysis_partial");
@@ -914,6 +947,13 @@ export async function runLocalAudit(
           experimentIds:[...new Set(obligation.experimentIds)],
           sourceWitnesses:[...new Set(obligation.sourceWitnesses)]})),
       );
+      analysisProgressStore.recordHypothesisQualifications(lead.id,
+        detail?.hypothesisQualifications||[]);
+      if(detail?.hypothesisQualifications.length){
+        await appendFile(logFile,"[HYPOTHESIS_QUALIFICATION_GATE] "+JSON.stringify({
+          leadId:lead.id,path:lead.path,sourceSha256:lead.sourceSha256,
+          results:detail.hypothesisQualifications.map(q=>({id:q.hypothesisId,status:q.status,reason:q.reason}))})+"\n");
+      }
       analysisProgressStore.markTerminalAssessment(lead.id,
         lead.state.kind==="assessed" ? lead.state.reason : undefined);
     }
