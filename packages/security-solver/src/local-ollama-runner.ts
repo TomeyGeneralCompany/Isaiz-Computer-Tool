@@ -3754,7 +3754,6 @@ export async function runLocalAudit(
           if(analyzeTurnsRemaining<=0)
             await closeAnalysis(stageLock.analysisProgress.pendingIds.length?'partial':'complete',
               stageLock.analysisProgress.pendingIds.length?'analysis_turn_budget_exhausted':'');
-ss.pendingIds.length?'analysis_turn_budget_exhausted':'');
           continue;
         }
         if((action.action==='plan_probe'||action.action==='verify_source') &&
