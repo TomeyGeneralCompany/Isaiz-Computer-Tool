@@ -327,13 +327,13 @@ function qualifyHypothesisSet(input:{
       sourceWitnesses};
     const constructed=input.candidates.some(c=>c.hypothesisId===h.id&&
       c.witnesses.some(w=>w.path===h.file&&w.sourceSha256===snapshot.sha256));
-    return constructed
-      ?{hypothesisId:h.id,status:"supported" as const,
-         reason:"Category-matched source evidence is bound to a constructible experiment.",
-         sourceWitnesses}
-      :{hypothesisId:h.id,status:"deferred" as const,
-         reason:"Source evidence supports investigation, but no source-bound experiment was constructible in the primary pass.",
-         sourceWitnesses};
+    if(constructed||h.language!=="solidity")return {hypothesisId:h.id,status:"supported" as const,
+      reason:constructed?"Category-matched source evidence is bound to a constructible experiment.":
+        "Category-matched source evidence is qualified for the language-specific verifier.",
+      sourceWitnesses};
+    return {hypothesisId:h.id,status:"deferred" as const,
+      reason:"Source evidence supports investigation, but no source-bound Solidity experiment was constructible in the primary pass.",
+      sourceWitnesses};
   });
 }
 
