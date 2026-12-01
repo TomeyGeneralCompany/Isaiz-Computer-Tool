@@ -468,7 +468,7 @@ contract PlainVault {
     execFileSync("git", ["-C", repoDir, "add", "."]);
     execFileSync("git", ["-C", repoDir, "commit", "-q", "-m", "init"]);
 
-    process.env.LOCAL_ANALYZE_MODEL_TURNS = "48";
+    process.env.LOCAL_ANALYZE_MODEL_TURNS = "24";
     const auditLog = join(tmp, "audit.log");
     const answer = await runLocalAudit(
       "Audit DeFi contracts",
@@ -478,7 +478,7 @@ contract PlainVault {
       "mock",
       "Offline audit",
       {
-        maxTurns: 64,
+        maxTurns: 30,
         numCtx: 16384,
         numPredict: 512,
         numThreads: 4,
