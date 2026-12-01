@@ -337,6 +337,8 @@ export async function runLocalAudit(
   let analyzeModelPending=false;
   let analyzeTurnsRemaining=0;
   const analyzeApprovedIds=new Set<string>();
+  const analyzeExperimentLeadIds=new Map<string,string>();
+  const analyzePreparedExperiments=new Map<string,PreparedSecurityExperiment>();
   type AnalysisPacket={id:string;path:string;selector:string;sourceEvidence:string;sourceSha256:string;sourceCommit:string;sourceExcerpt:string;excerptStart:number;truncated:boolean};
   const analysisPackets=new Map<string,AnalysisPacket>();
   const deterministicEscalationCache:EscalationCache=new Map();
@@ -958,9 +960,17 @@ export async function runLocalAudit(
       if(!record||record.lifecycle==="queued")continue;
       if(["analysis_exhausted","dependencies_pending","experiment_pending","experiment_completed","blocked"].includes(record.lifecycle))continue;
       const detail=analysisResults.get(lead.id);
+      // Accepted model proposals are controller-constructed from the same
+      // immutable source hypothesis inventory. Preserve that binding in the
+      // durable progress store instead of treating model-driven analysis as
+      // missing merely because it did not run the deterministic turn driver.
+      const modelConstructed=stagedPlans
+        .filter(entry=>analyzeExperimentLeadIds.get(entry.id)===lead.id)
+        .map(entry=>analyzePreparedExperiments.get(entry.id))
+        .filter((entry):entry is PreparedSecurityExperiment=>!!entry);
       // Candidate experiment identity must match the actual stage-owned queue,
       // not the offline planner's separate SHA identifier.
-      const constructed=detail?.experimentCandidates||[];
+      const constructed=[...(detail?.experimentCandidates||[]),...modelConstructed];
       // The verifier identifies an executable probe by its target and
       // transaction sequence; hypothesis wording is metadata.
       const sameExecutablePlan=(candidate:{path:string;selector:string;sequence?:unknown},
@@ -1001,7 +1011,7 @@ export async function runLocalAudit(
         lead.id,
         detail?.decision.matchedHypotheses.map(x=>x.id)||[],
         [...unresolvedAssessment,
-          ...(!detail?['analysis_result_missing']:[]),
+          ...(!detail&&modelConstructed.length===0?['analysis_result_missing']:[]),
           ...(detail?.constructionFeasibility.skippedReason==='missing_declarations'
             ?['source_abi_declarations_missing']:[]),
           ...missing.map(x=>'constructed_but_not_scheduled:'+x.id)],
