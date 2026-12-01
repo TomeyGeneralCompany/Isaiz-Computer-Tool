@@ -339,6 +339,7 @@ export async function runLocalAudit(
   const analyzeApprovedIds=new Set<string>();
   const analyzeExperimentLeadIds=new Map<string,string>();
   const analyzePreparedExperiments=new Map<string,PreparedSecurityExperiment>();
+  const rejectedAnalyzeProposals=new Map<string,number>();
   type AnalysisPacket={id:string;path:string;selector:string;sourceEvidence:string;sourceSha256:string;sourceCommit:string;sourceExcerpt:string;excerptStart:number;truncated:boolean};
   const analysisPackets=new Map<string,AnalysisPacket>();
   const deterministicEscalationCache:EscalationCache=new Map();
@@ -3686,15 +3687,40 @@ export async function runLocalAudit(
             }
           }
           if(acceptError && turnProvider==="ollama")geminiEscalationReason="qwen_experiment_rejected";
-          if(acceptError)await appendFile(logFile,'[ANALYSIS_EXPERIMENT_REJECTED] '+
-            JSON.stringify({path:action.path,selector:action.query,error:acceptError,
-              remainingTurns:analyzeTurnsRemaining})+'\n');
-          messages.push({role:'user',content:acceptError
-            ? 'discover_experiment rejected: '+acceptError+'. '+analysisPacketPrompt()
-            : 'Accepted discover_experiment ('+action.query+'). Remaining ANALYZE turns: '+analyzeTurnsRemaining+'. '+analysisPacketPrompt()});
+          let deferredRepeatedRejection=false;
+          if(acceptError){
+            await appendFile(logFile,'[ANALYSIS_EXPERIMENT_REJECTED] '+
+              JSON.stringify({path:action.path,selector:action.query,error:acceptError,
+                remainingTurns:analyzeTurnsRemaining})+'\\n');
+            if(proposedLead){
+              const rejectionKey=JSON.stringify([proposedLead.id,acceptError]);
+              const rejectionCount=(rejectedAnalyzeProposals.get(rejectionKey)||0)+1;
+              rejectedAnalyzeProposals.set(rejectionKey,rejectionCount);
+              const pending=stageLock.analysisLeads.find(lead=>lead.id===proposedLead.id)?.state.kind==='pending';
+              if(rejectionCount>=2&&pending){
+                stageLock.recordLeadAssessment(proposedLead.id,{kind:'assessed',
+                  sourceEvidence:[proposedLead.sourceEvidence],
+                  hypothesis:action.hypothesis?.trim()||'No source-qualified constructible hypothesis',
+                  disposition:'defer',
+                  reason:'Repeated identical experiment proposal was rejected: '+acceptError.slice(0,420)},'model');
+                analyzeTurnsRemaining++;
+                deferredRepeatedRejection=true;
+                await appendFile(logFile,'[ANALYSIS_MODEL_LEAD_DEFERRED_AFTER_REJECTIONS] '+
+                  JSON.stringify({leadId:proposedLead.id,path:action.path,selector:action.query,
+                    rejectionCount,reason:acceptError.slice(0,420),
+                    remainingTurns:analyzeTurnsRemaining})+'\\n');
+              }
+            }
+          }
+          messages.push({role:'user',content:deferredRepeatedRejection
+            ? 'This lead was deferred after the same source-qualified experiment was rejected twice. Continue with the next pending lead; do not repeat that proposal. '+analysisPacketPrompt()
+            : acceptError
+              ? 'discover_experiment rejected: '+acceptError+'. '+analysisPacketPrompt()
+              : 'Accepted discover_experiment ('+action.query+'). Remaining ANALYZE turns: '+analyzeTurnsRemaining+'. '+analysisPacketPrompt()});
           if(analyzeTurnsRemaining<=0)
             await closeAnalysis(stageLock.analysisProgress.pendingIds.length?'partial':'complete',
               stageLock.analysisProgress.pendingIds.length?'analysis_turn_budget_exhausted':'');
+ss.pendingIds.length?'analysis_turn_budget_exhausted':'');
           continue;
         }
         if((action.action==='plan_probe'||action.action==='verify_source') &&
