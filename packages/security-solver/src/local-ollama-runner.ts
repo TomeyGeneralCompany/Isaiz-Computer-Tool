@@ -994,7 +994,7 @@ export async function runLocalAudit(
       limits.onAnalysisCertificate?.(partialCert);
       await appendFile(logFile,"[ANALYSIS_SUSPENDED] "+JSON.stringify({
         reason:effectiveReason,pendingIds:partialCert.pendingIds,
-        remainingInventory:analysisProgressStore.remaining,stagedPlans:stagedPlans.length})+"\\n");
+        remainingInventory:analysisProgressStore.remaining,stagedPlans:stagedPlans.length})+"\n");
       throw new Error("ANALYSIS_INCOMPLETE_SUSPENDED: "+effectiveReason);
     }
     await pruneUnqualifiedHypothesisPlans();
