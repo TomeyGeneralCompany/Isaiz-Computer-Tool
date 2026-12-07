@@ -753,4 +753,143 @@ contract MarketWithContractGuards is OwnableUpgradeable {
   }
 }
 
+// 11. Regression: multi-batch AI resume + deterministic pre-triage + structured dossier in ANALYZE prompt
+{
+  const finalSchema = {
+    type: "object",
+    properties: {
+      findings: { type: "array" },
+      outcome: { type: "string" },
+      reason: { type: "string" },
+    },
+    required: ["findings", "outcome", "reason"],
+  };
+  const tmp = await mkdtemp(join(tmpdir(), "lotus-multibatch-dossier-"));
+  const prevUrl = process.env.AUTOHACK_OLLAMA_URL;
+  const prevMaxLeads = process.env.LOCAL_ANALYZE_MAX_LEADS;
+  const prevMaxBatches = process.env.LOCAL_ANALYZE_MAX_BATCHES;
+  const prevPreTriage = process.env.LOCAL_ANALYZE_DETERMINISTIC_PRETRIAGE;
+  const prevCheckpointRoot = process.env.LOTUS_ANALYSIS_CHECKPOINT_ROOT;
+  const seenDossiers: Array<Record<string, unknown>> = [];
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const enumActions: string[] = body?.format?.properties?.action?.enum || [];
+    const lastUser = [...(body.messages || [])].reverse().find((m: any) => m.role === "user")?.content || "";
+    res.setHeader("content-type", "application/json");
+    if (enumActions.includes("assess_lead")) {
+      const m = lastUser.match(/Controller-verified identity and bounded source excerpt: (\{[\s\S]*?\})\. Reply using assess_lead/);
+      assert.ok(m, "ANALYZE prompt must include controller-verified identity JSON");
+      const ev = JSON.parse(m[1]);
+      assert.ok(ev.dossier && typeof ev.dossier === "object", "ANALYZE prompt must include structured dossier");
+      assert.ok(["financial_high", "privileged", "standard"].includes(ev.dossier.tier),
+        `dossier.tier must be valid (got ${ev.dossier.tier})`);
+      seenDossiers.push(ev.dossier);
+      res.end(JSON.stringify({
+        message: {
+          role: "assistant",
+          content: JSON.stringify({
+            action: "defer_lead",
+            leadId: ev.id,
+            path: ev.path,
+            query: ev.selector,
+            hypothesis: "none",
+            answer: "No unguarded drain path observed in this isolated synthetic contract without external pool wiring.",
+          }),
+        },
+      }));
+      return;
+    }
+    if (enumActions.length === 1 && enumActions[0] === "finalize_analysis") {
+      res.end(JSON.stringify({
+        message: { role: "assistant", content: JSON.stringify({ action: "finalize_analysis", path: "", query: "", answer: "" }) },
+      }));
+      return;
+    }
+    res.end(JSON.stringify({
+      message: {
+        role: "assistant",
+        content: JSON.stringify({
+          action: "final",
+          path: "",
+          query: "",
+          answer: "",
+          result: { findings: [], outcome: "no_testable_candidate", reason: "All batches assessed cleanly." },
+        }),
+      },
+    }));
+  });
+  try {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    process.env.AUTOHACK_OLLAMA_URL = `http://127.0.0.1:${addr.port}/api/chat`;
+    process.env.LOCAL_ANALYZE_MAX_LEADS = "1";
+    process.env.LOCAL_ANALYZE_MAX_BATCHES = "4";
+    process.env.LOCAL_ANALYZE_DETERMINISTIC_PRETRIAGE = "true";
+    process.env.LOTUS_ANALYSIS_CHECKPOINT_ROOT = join(tmp, "checkpoints");
+    const repoDir = join(tmp, "source-1");
+    await mkdir(join(repoDir, "contracts"), { recursive: true });
+    await writeFile(
+      join(repoDir, "contracts", "Vault.sol"),
+      [
+        "pragma solidity 0.8.4;",
+        "contract Vault {",
+        "  mapping(address => uint256) public balances;",
+        "  function deposit() external payable { balances[msg.sender] += msg.value; }",
+        "  function withdraw(uint256 amount) external { require(balances[msg.sender] >= amount, \"low\"); balances[msg.sender] -= amount; payable(msg.sender).transfer(amount); }",
+        "  function note(uint256 x) external returns (uint256) { return x + 1; }",
+        "}",
+      ].join("\n") + "\n",
+    );
+    execFileSync("git", ["init", "-q", repoDir]);
+    execFileSync("git", ["-C", repoDir, "config", "user.email", "ci@example.com"]);
+    execFileSync("git", ["-C", repoDir, "config", "user.name", "CI"]);
+    execFileSync("git", ["-C", repoDir, "add", "."]);
+    execFileSync("git", ["-C", repoDir, "commit", "-q", "-m", "init"]);
+    const auditLog = join(tmp, "audit-multibatch.log");
+    await runLocalAudit("Audit Vault across multiple batches", auditLog, 30000, tmp, "mock", "Offline audit", {
+      maxTurns: 40,
+      numCtx: 8192,
+      numPredict: 512,
+      numThreads: 4,
+      productionWorkflow: true,
+      controllerIndex: true,
+      finalSchema,
+      initialSourcePaths: ["source-1/contracts/Vault.sol"],
+      staticLeads: [
+        { path: "source-1/contracts/Vault.sol", line: 4, rule: "financial-review", message: "Check deposit" },
+        { path: "source-1/contracts/Vault.sol", line: 5, rule: "financial-review", message: "Check withdraw" },
+      ],
+      verifyPython: async () => JSON.stringify({ status: "behavior_not_observed", behavior_observed: false }),
+      validateFinal: async () => null,
+    });
+    const logText = await readFile(auditLog, "utf8");
+    assert.ok(seenDossiers.length >= 2, `Expected at least 2 AI-assessed leads across batches, got ${seenDossiers.length}`);
+    assert.ok(seenDossiers.some(d => d.tier === "financial_high"),
+      "Financial deposit/withdraw leads must be classified as financial_high in dossier");
+    assert.ok(seenDossiers.some(d => Array.isArray(d.siblingEntrypoints) && d.siblingEntrypoints.length > 0),
+      "Dossier must include siblingEntrypoints so AI sees related contract functions");
+    assert.ok(logText.includes("[ANALYSIS_MULTI_BATCH_CONTINUE]"),
+      "Non-deterministic AI run must continue across multiple ANALYZE batches");
+    assert.ok(logText.includes('"inventoryCoverage":"complete"'),
+      "Multi-batch AI run must complete the full candidate inventory");
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    if (prevUrl === undefined) delete process.env.AUTOHACK_OLLAMA_URL;
+    else process.env.AUTOHACK_OLLAMA_URL = prevUrl;
+    if (prevMaxLeads === undefined) delete process.env.LOCAL_ANALYZE_MAX_LEADS;
+    else process.env.LOCAL_ANALYZE_MAX_LEADS = prevMaxLeads;
+    if (prevMaxBatches === undefined) delete process.env.LOCAL_ANALYZE_MAX_BATCHES;
+    else process.env.LOCAL_ANALYZE_MAX_BATCHES = prevMaxBatches;
+    if (prevPreTriage === undefined) delete process.env.LOCAL_ANALYZE_DETERMINISTIC_PRETRIAGE;
+    else process.env.LOCAL_ANALYZE_DETERMINISTIC_PRETRIAGE = prevPreTriage;
+    if (prevCheckpointRoot === undefined) delete process.env.LOTUS_ANALYSIS_CHECKPOINT_ROOT;
+    else process.env.LOTUS_ANALYSIS_CHECKPOINT_ROOT = prevCheckpointRoot;
+    await rm(tmp, { recursive: true, force: true });
+  }
+}
+
 console.log("DeFi probes, security classification, ANALYZE window & REVIEW anti-bias tests PASSED");

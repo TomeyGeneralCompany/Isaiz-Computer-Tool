@@ -32,6 +32,14 @@ jobs:
       LOCAL_HUNT_DYNAMIC_ALLOWANCE: 'true'
       LOCAL_CONTROLLER_FULL_SOURCE_INDEX: 'true'
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_AUGMENT_MODE: hybrid
+      GEMINI_AUGMENT_STAGES: ANALYZE,EXPERIMENT,REVIEW
+      GEMINI_THINKING_LEVEL: MEDIUM
+      GEMINI_MIN_INTERVAL_MS: '5000'
+      GEMINI_TIMEOUT_MS: '120000'
+      GEMINI_FALLBACK_MODEL: gemini-3.1-flash-lite
+      LOCAL_ANALYZE_DETERMINISTIC_PRETRIAGE: 'true'
+      LOCAL_ANALYZE_MAX_BATCHES: '12'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,6 +54,15 @@ jobs:
           mkdir -p data/repair-feedback
           bash scripts/install-static-analysis.sh
           echo "Installed local static analyzers (semgrep, slither, solc-0.8.30)" | tee -a data/repair-feedback/setup.log
+          bash scripts/install-deterministic-specialists.sh --core || true
+          SPECIALIST_ROOT="${LOTUS_SPECIALIST_ROOT:-$HOME/.lotus-tools}"
+          if [[ -f "$SPECIALIST_ROOT/env.sh" ]]; then
+            echo "$SPECIALIST_ROOT/bin" >> "$GITHUB_PATH"
+            echo "$SPECIALIST_ROOT/python/bin" >> "$GITHUB_PATH"
+            [[ -x "$SPECIALIST_ROOT/python/bin/python3" ]] && echo "LOTUS_PYTHON=$SPECIALIST_ROOT/python/bin/python3" >> "$GITHUB_ENV"
+            [[ -f "$SPECIALIST_ROOT/javaparser-path.txt" ]] && echo "JAVAPARSER_JAR=$(cat "$SPECIALIST_ROOT/javaparser-path.txt")" >> "$GITHUB_ENV"
+            echo "Activated core deterministic specialists from $SPECIALIST_ROOT" | tee -a data/repair-feedback/setup.log
+          fi
 
           # Preserve the actual setup failure instead of reporting a fabricated test exit code.
           # The runner is a systemd service: do not assume the interactive shell's

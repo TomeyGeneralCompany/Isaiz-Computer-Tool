@@ -24,7 +24,7 @@ import { SoliditySourceIndex } from "./solidity-source-index";
 import { allocateAuditContext, compactAuditContext, compactAuditContextWithRequiredTail, auditCheckpoint, fitAuditToolOutput, latestAuditExchangeStart } from "./audit-context";
 import { soliditySequenceSchema, soliditySequenceJsonSchema, type SoliditySequence } from "./solidity-sequence";
 import { readSourcePage, searchSourcePage, listSourcePage, pageOffset, type ReadSpan } from "./source-inspection";
-import { buildAnalysisCandidateQueue, reconcileStagedLeadSelectors, buildProgramFactsGraph, createHostFactsAdapters, detectAvailableAdapters, driveDeterministicAuditTurn, evaluateAnalysisLead, generateHypotheses, generateRelationalHypotheses, isTestOrMockContractPath, resolveLocalModelAdapter, type ClosedLoopLeadResult, type DeterministicAnalysisResult, type EscalationCache, type ProgramFactsGraph, type SecurityHypothesis } from "./deterministic";
+import { buildAnalysisCandidateQueue, reconcileStagedLeadSelectors, buildProgramFactsGraph, createHostFactsAdapters, detectAvailableAdapters, driveDeterministicAuditTurn, evaluateAnalysisLead, generateHypotheses, generateRelationalHypotheses, isTestOrMockContractPath, resolveLocalModelAdapter, runClosedLoopLeadAnalysis, type ClosedLoopLeadResult, type DeterministicAnalysisResult, type EscalationCache, type ProgramFactsGraph, type SecurityHypothesis } from "./deterministic";
 import { auditActionSchema, auditProtocolPrompt, decodeAuditAction } from "./local-audit-protocol";
 import { appendFileSync } from "node:fs";
 import { appendFile, mkdtemp, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
@@ -368,10 +368,84 @@ export async function runLocalAudit(
   let analysisBatchSize=18;
   let analysisPerFileCap=4;
   let analysisTurnBudget=24;
+  let maxAnalyzeBatches=12;
+  let analyzeBatchesRunThisSession=0;
+  let currentLoopTurn=0;
   const analysisResults=new Map<string,DeterministicAnalysisResult>();
   const MAX_ANALYZE_REJECTIONS_PER_LEAD=3;
   const analyzeLeadRejections=new Map<string,number>();
   let lastAnalyzeFeedback:{leadId:string;error:string;attempts:number}|null=null;
+  type LeadDossier={
+    tier:"financial_high"|"privileged"|"standard";
+    abi?:string;
+    siblingEntrypoints?:string[];
+    guards?:string[];
+    stateWrites?:string[];
+    sinks?:string[];
+    specialistSignals?:string[];
+    staticAlerts?:string[];
+    candidateHypotheses?:Array<{category:string;priority:number;summary:string}>;
+  };
+  const leadDossierCache=new Map<string,LeadDossier>();
+  const enrichedLeadIds=new Set<string>();
+  const buildLeadDossier=(packet:AnalysisPacket):LeadDossier=>{
+    const cached=leadDossierCache.get(packet.id);
+    if(cached)return cached;
+    const invCand=analysisProgressStore?.candidates.find(c=>c.id===packet.id);
+    const selShort=packet.selector.slice(packet.selector.lastIndexOf(".")+1).split("(")[0];
+    const decls=deterministicDeclarationsCache.get(packet.path)||[];
+    const decl=decls.find(d=>d.selector===packet.selector) || decls.find(d=>d.selector.endsWith("."+selShort));
+    const abi=decl ? `${decl.selector}(${decl.inputs.join(",")}) [${decl.operation}]` : undefined;
+    const siblingEntrypoints=decls
+      .filter(d=>d.operation==="send" && d.selector!==packet.selector)
+      .map(d=>d.selector)
+      .slice(0,6);
+    const fileFacts=deterministicProgramGraph?.byFile.get(packet.path)?.facts||[];
+    const symbolFacts=fileFacts.filter(f=>
+      !f.symbol || f.symbol===packet.selector ||
+      f.symbol.endsWith("."+selShort) || packet.selector.endsWith("."+f.symbol));
+    const uniqSlice=(items:string[],max=4)=>[...new Set(items.filter(Boolean))].slice(0,max);
+    const guards=uniqSlice(symbolFacts
+      .filter(f=>f.kind==="auth_guard"||f.kind==="constraint_guard")
+      .map(f=>`${f.kind}@L${f.line}:${f.detail.slice(0,70)}`),4);
+    const stateWrites=uniqSlice(symbolFacts
+      .filter(f=>f.kind==="state_write"||f.kind==="unguarded_mutation")
+      .map(f=>`${f.kind}@L${f.line}:${f.detail.slice(0,70)}`),4);
+    const sinks=uniqSlice(symbolFacts
+      .filter(f=>["value_transfer","mint_or_burn","privileged_primitive","initializer","sink_html","sink_path","sink_command","sink_sql","sink_deserialization"].includes(f.kind))
+      .map(f=>`${f.kind}@L${f.line}:${f.detail.slice(0,70)}`),4);
+    const specialistSignals=uniqSlice(symbolFacts
+      .filter(f=>["smt_unsat_guard","smt_sat_witness","foundry_invariant_violated","foundry_property_held","symbolic_finding","taint_flow","property_counterexample"].includes(f.kind))
+      .map(f=>`${f.kind}[${f.adapter}]:${f.detail.slice(0,80)}`),4);
+    const staticAlerts=uniqSlice((limits.staticLeads||[])
+      .filter(s=>s.path===packet.path && (!s.message || s.message.includes(selShort) || (invCand?.staticLeadIds||[]).length>0))
+      .map(s=>`${s.rule||s.engine||"static"}@L${s.line||0}:${(s.message||"").slice(0,70)}`),3);
+    const matchedHyps=hypothesesForLead(packet.path,packet.selector,packet.sourceEvidence);
+    const candidateHypotheses=matchedHyps.slice(0,2).map(h=>({
+      category:h.category,priority:h.priority,summary:h.statement.slice(0,130),
+    }));
+    const reasons=invCand?.selectionReasons||[];
+    const isFinancialHigh=
+      reasons.some(r=>r.startsWith("financial_entrypoint")||r.startsWith("shared_state_coupling")) ||
+      symbolFacts.some(f=>["value_transfer","mint_or_burn","foundry_invariant_violated","smt_unsat_guard","property_counterexample"].includes(f.kind)) ||
+      matchedHyps.some(h=>h.priority>=80);
+    const isPrivileged=!isFinancialHigh && (
+      reasons.some(r=>r.startsWith("privileged_role")) ||
+      symbolFacts.some(f=>["privileged_primitive","unguarded_mutation","initializer","auth_guard"].includes(f.kind)));
+    const dossier:LeadDossier={
+      tier:isFinancialHigh?"financial_high":isPrivileged?"privileged":"standard",
+      ...(abi?{abi}:{}),
+      ...(siblingEntrypoints.length?{siblingEntrypoints}:{}),
+      ...(guards.length?{guards}:{}),
+      ...(stateWrites.length?{stateWrites}:{}),
+      ...(sinks.length?{sinks}:{}),
+      ...(specialistSignals.length?{specialistSignals}:{}),
+      ...(staticAlerts.length?{staticAlerts}:{}),
+      ...(candidateHypotheses.length?{candidateHypotheses}:{}),
+    };
+    leadDossierCache.set(packet.id,dossier);
+    return dossier;
+  };
   const nextAnalysisPacket=()=>stageLock?.analysisLeads.find(x=>x.state.kind==='pending');
   const recordAnalyzeRejection=async(leadId:string|undefined,error:string):Promise<boolean>=>{
     const targetLead=leadId&&stageLock?.analysisLeads.find(x=>x.id===leadId&&x.state.kind==='pending')
@@ -414,11 +488,13 @@ export async function runLocalAudit(
     const usedChars=Math.max(0,Math.min(packet.sourceExcerpt.length,Math.floor(excerptChars)));
     // All identity fields remain intact. Only the source excerpt can be bounded;
     // the original span and hash remain available in controller evidence.
+    const dossier=buildLeadDossier(packet);
     const evidence={id:packet.id,path:packet.path,selector:packet.selector,
       sourceCommit:packet.sourceCommit,sourceSha256:packet.sourceSha256,
       sourceEvidence:packet.sourceEvidence,excerptStart:packet.excerptStart,
       sourceExcerpt:packet.sourceExcerpt.slice(0,usedChars),
-      excerptTruncated:packet.truncated||packet.sourceExcerpt.length>usedChars};
+      excerptTruncated:packet.truncated||packet.sourceExcerpt.length>usedChars,
+      dossier};
     const correctionBanner=(lastAnalyzeFeedback && lastAnalyzeFeedback.leadId===next.id)
       ? 'PREVIOUS ATTEMPT REJECTED ('+lastAnalyzeFeedback.attempts+'/'+MAX_ANALYZE_REJECTIONS_PER_LEAD+'): '+
         lastAnalyzeFeedback.error+'. Fix that exact field now (for assess_lead include hypothesis >=12 chars and answer >=20 chars; for defer_lead set hypothesis="none" and answer >=20 chars). '
@@ -889,7 +965,7 @@ export async function runLocalAudit(
       await appendFile(logFile,"[STAGE_UNLOCK] ANALYZE -> EXPERIMENT\n");
       return;
     }
-    if(adapter==="deterministic")stageLock.completeAnalysisBatch();
+    if(adapter==="deterministic"||(status==="complete"&&stageLock.analysisProgress.pendingIds.length===0))stageLock.completeAnalysisBatch();
     for(const lead of stageLock.analysisLeads){
       const record=analysisProgressStore.records.get(lead.id);
       if(!record||record.lifecycle==="queued")continue;
@@ -951,6 +1027,7 @@ export async function runLocalAudit(
         lead.state.kind==="assessed" ? lead.state.reason : undefined);
     }
     analysisProgressStore.processedBatches++;
+    analyzeBatchesRunThisSession++;
     analysisInventoryMeta.queuedRemaining=analysisProgressStore.remaining;
     await analysisProgressStore.save();
     // Update the human-readable inventory artifact after every batch. The
@@ -971,6 +1048,7 @@ export async function runLocalAudit(
     await rename(inventoryTemporary,inventoryDestination);
     await appendFile(logFile,"[ANALYSIS_BATCH_COMPLETE] "+JSON.stringify({
       batch:analysisProgressStore.processedBatches,
+      sessionBatch:analyzeBatchesRunThisSession,
       resolved:analysisProgressStore.assessed,
       inventoryTotal:analysisProgressStore.records.size,
       queuedRemaining:analysisProgressStore.remaining,
@@ -979,6 +1057,26 @@ export async function runLocalAudit(
       const admitted=await admitNextAnalysisBatch();
       if(admitted===0)throw new Error("ANALYSIS_INVENTORY_STALLED: queued candidates could not be admitted");
       return;
+    }
+    const aiReserveMs=Math.min(120_000,Math.max(5_000,Math.floor(timeoutMs*0.15)));
+    const aiTimeBudgetOk=allowance.unbounded || Date.now() < allowance.deadline - aiReserveMs;
+    const aiTurnBudgetOk=currentLoopTurn + 8 < allowance.turns;
+    if(adapter!=="deterministic" && status==="complete" && analysisProgressStore.remaining>0 &&
+       analyzeBatchesRunThisSession<maxAnalyzeBatches && aiTimeBudgetOk && aiTurnBudgetOk){
+      analyzeLeadRejections.clear();
+      lastAnalyzeFeedback=null;
+      const admitted=await admitNextAnalysisBatch();
+      if(admitted>0){
+        await appendFile(logFile,"[ANALYSIS_MULTI_BATCH_CONTINUE] "+JSON.stringify({
+          sessionBatch:analyzeBatchesRunThisSession+1,
+          maxAnalyzeBatches,
+          admitted,
+          queuedRemaining:analysisProgressStore.remaining,
+          turnsUsed:currentLoopTurn,
+          turnsAllowance:allowance.turns,
+        })+"\n");
+        return;
+      }
     }
     // A completed analytical inventory does not mean construction has been
     // exhausted. Give every pending property a source-only full-graph repair
@@ -1585,6 +1683,7 @@ export async function runLocalAudit(
       }
     }
     for (let turn = 0; allowance.unbounded || turn < allowance.turns; turn++) {
+      currentLoopTurn=turn;
       usedTurns=turn+1;
       controller.signal.throwIfAborted();
       const progressSnap=workflow?.snapshot();
@@ -1971,12 +2070,49 @@ export async function runLocalAudit(
         for(const record of analysisProgressStore.records.values()){
           if(record.lifecycle!=="queued")stageLock.restoreResolvedAnalysisCandidate(record.id);
         }
-        const envMaxLeads=Number(process.env.LOCAL_ANALYZE_MAX_LEADS??18);
-        analysisBatchSize=Number.isSafeInteger(envMaxLeads)&&envMaxLeads>=1?Math.min(envMaxLeads,64):(adapter==="deterministic"?18:6);
+        const rawMaxLeads=process.env.LOCAL_ANALYZE_MAX_LEADS;
+        const envMaxLeads=rawMaxLeads!==undefined?Number(rawMaxLeads):(adapter==="deterministic"?18:12);
+        analysisBatchSize=Number.isSafeInteger(envMaxLeads)&&envMaxLeads>=1?Math.min(envMaxLeads,64):(adapter==="deterministic"?18:12);
         const envMaxPerFile=Number(process.env.LOCAL_ANALYZE_MAX_PER_FILE??4);
         analysisPerFileCap=Number.isSafeInteger(envMaxPerFile)&&envMaxPerFile>=1?Math.min(envMaxPerFile,16):4;
-        const envAnalyzeTurns=Number(process.env.LOCAL_ANALYZE_MODEL_TURNS??24);
-        analysisTurnBudget=Number.isSafeInteger(envAnalyzeTurns)&&envAnalyzeTurns>=1?Math.min(envAnalyzeTurns,200):24;
+        const rawAnalyzeTurns=process.env.LOCAL_ANALYZE_MODEL_TURNS;
+        const envAnalyzeTurns=rawAnalyzeTurns!==undefined?Number(rawAnalyzeTurns):(adapter==="deterministic"?24:36);
+        analysisTurnBudget=Number.isSafeInteger(envAnalyzeTurns)&&envAnalyzeTurns>=1?Math.min(envAnalyzeTurns,200):(adapter==="deterministic"?24:36);
+        const envMaxBatches=Number(process.env.LOCAL_ANALYZE_MAX_BATCHES??12);
+        maxAnalyzeBatches=Number.isSafeInteger(envMaxBatches)&&envMaxBatches>=1?Math.min(envMaxBatches,100):12;
+        let preTriagedCount=0;
+        const preTriageEnabled=adapter!=="deterministic" && !!deterministicProgramGraph &&
+          process.env.LOCAL_ANALYZE_DETERMINISTIC_PRETRIAGE!=="false" &&
+          analysisProgressStore.remaining>analysisBatchSize;
+        if(preTriageEnabled && deterministicProgramGraph){
+          for(const cand of analysisProgressStore.candidates){
+            const rec=analysisProgressStore.records.get(cand.id);
+            if(!rec||rec.lifecycle!=="queued")continue;
+            const highRiskReason=cand.selectionReasons.some(r=>
+              r.startsWith("financial_entrypoint")||r.startsWith("shared_state_coupling")||
+              r.startsWith("privileged_role")||r.startsWith("external_call"));
+            if(highRiskReason||cand.staticLeadIds.length>0)continue;
+            const decision=evaluateAnalysisLead(deterministicProgramGraph,{
+              leadId:cand.id,path:cand.path,selector:cand.selector,sourceEvidence:cand.sourceEvidence,
+            });
+            if(decision.action==="defer_lead"&&decision.matchedHypotheses.length===0){
+              const reason=("deterministic_pre_triage: "+(decision.answer||"no_supported_security_hypothesis")).slice(0,500);
+              if(analysisProgressStore.recordPreTriageDeferral(cand.id,reason)){
+                stageLock.restoreResolvedAnalysisCandidate(cand.id);
+                preTriagedCount++;
+              }
+            }
+          }
+          if(preTriagedCount>0){
+            await analysisProgressStore.save();
+            await appendFile(logFile,"[ANALYSIS_PRETRIAGE_COMPLETE] "+JSON.stringify({
+              preTriagedCount,
+              remainingForModel:analysisProgressStore.remaining,
+              totalInventory:analysisProgressStore.records.size,
+              progressFile,
+            })+"\n");
+          }
+        }
         for(const blocked of candidateQueue.blocked){
           await appendFile(logFile,"[ANALYSIS_LEAD_BLOCKED] "+JSON.stringify(blocked)+"\n");
         }
@@ -1986,6 +2122,7 @@ export async function runLocalAudit(
             admittedCount:analysisProgressStore.assessed,
             queuedCount:analysisProgressStore.remaining,
             blockedCount:candidateQueue.blocked.length,
+            preTriagedCount,
             candidates:candidateQueue.inventory.map(({sourceExcerpt:_ex,...rest})=>rest),
           },null,2),{mode:0o600});
         }catch{}
@@ -1993,9 +2130,11 @@ export async function runLocalAudit(
           totalCandidates:candidateQueue.inventory.length,
           queuedCount:analysisProgressStore.remaining,
           resumedProcessed:analysisProgressStore.assessed,
+          preTriagedCount,
           blockedCount:candidateQueue.blocked.length,
           maxAdmittedLeads:analysisBatchSize,
           maxPerFileLeads:analysisPerFileCap,
+          maxAnalyzeBatches,
           progressFile,
         })+"\n");
         await admitNextAnalysisBatch();
@@ -2957,11 +3096,53 @@ export async function runLocalAudit(
           turn:turn+1,origin:'controller'});
       }
       const inferredStage=(stageLock?.currentStage || (analyzeModelPending ? "ANALYZE" : "EXPERIMENT"));
+      let activeLeadDossier:LeadDossier|undefined;
+      if(adapter!=="deterministic" && !controllerAction && stageLock?.currentStage==="ANALYZE"){
+        const pendingLead=nextAnalysisPacket();
+        const pendingPacket=pendingLead ? analysisPackets.get(pendingLead.id) : undefined;
+        if(pendingPacket){
+          activeLeadDossier=buildLeadDossier(pendingPacket);
+          if(activeLeadDossier.tier==="financial_high" && !enrichedLeadIds.has(pendingPacket.id) &&
+             deterministicProgramGraph && deterministicSourceSnapshots.length>0 &&
+             process.env.LOTUS_DISABLE_ESCALATION!=="1"){
+            enrichedLeadIds.add(pendingPacket.id);
+            try {
+              const closedLoop=runClosedLoopLeadAnalysis({
+                graph:deterministicProgramGraph,
+                lead:{leadId:pendingPacket.id,path:pendingPacket.path,selector:pendingPacket.selector,sourceEvidence:pendingPacket.sourceEvidence},
+                sources:deterministicSourceSnapshots,
+                cache:deterministicEscalationCache,
+              });
+              if(closedLoop.addedFacts.length>0 || closedLoop.addedEdges.length>0){
+                deterministicProgramGraph=closedLoop.updatedGraph;
+                hypothesisCache.delete(pendingPacket.path+"\u0000"+pendingPacket.selector);
+                generatedHypothesesCache=null;
+                leadDossierCache.delete(pendingPacket.id);
+                activeLeadDossier=buildLeadDossier(pendingPacket);
+                if(activeAnalyzeInstruction){
+                  activeAnalyzeInstruction={role:"user",content:analysisPacketPrompt()};
+                  const idx=requestMessages.length-1;
+                  if(idx>=0 && requestMessages[idx]?.role==="user" && requestMessages[idx].content.includes("CURRENT ANALYZE TASK:"))
+                    requestMessages[idx]=activeAnalyzeInstruction;
+                }
+              }
+              if(closedLoop.escalatedAdapters.length>0){
+                await appendFile(logFile,"[ANALYSIS_LEAD_SPECIALIST_ENRICHED] "+JSON.stringify({
+                  leadId:pendingPacket.id,path:pendingPacket.path,selector:pendingPacket.selector,
+                  adapters:closedLoop.escalatedAdapters,addedFacts:closedLoop.addedFacts.length,
+                  fromCache:closedLoop.fromCache,
+                })+"\n");
+              }
+            } catch {}
+          }
+        }
+      }
+      const isHighPriorityLead=activeLeadDossier?.tier==="financial_high";
       const geminiBudgetAvailable=!geminiPermanentlyDisabled && geminiConfig.enabled &&
         geminiAugmentCalls<geminiConfig.maxCallsPerRun && Date.now()>=geminiCooldownUntil;
       const shouldInvokeGeminiFirst=adapter!=="deterministic" && !controllerAction && (
         adapter==="gemini" ||
-        (geminiBudgetAvailable && shouldUseGeminiForStage(geminiConfig,inferredStage,Boolean(geminiEscalationReason)))
+        (geminiBudgetAvailable && shouldUseGeminiForStage(geminiConfig,inferredStage,Boolean(geminiEscalationReason),isHighPriorityLead))
       );
       const turnModelLabel=adapter==="deterministic" ? model : (shouldInvokeGeminiFirst ? geminiConfig.model : model);
       if(!controllerAction) {
@@ -3016,7 +3197,7 @@ export async function runLocalAudit(
             const gemAttemptController=new AbortController();
             const gemSignal=AbortSignal.any([controller.signal,gemAttemptController.signal]);
             const gemProgress=(progress:any)=>{ onProgress?.(progress); };
-            const gemReason=adapter==="gemini" ? "adapter_gemini" : (geminiEscalationReason || "stage_primary");
+            const gemReason=adapter==="gemini" ? "adapter_gemini" : (geminiEscalationReason || (geminiConfig.mode==="hybrid" && isHighPriorityLead ? "hybrid_high_priority_lead" : "stage_primary"));
             const gemRes=await tryGeminiAugment(gemReason,gemSignal,gemProgress);
             if(gemRes) return gemRes;
           }

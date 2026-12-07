@@ -434,6 +434,14 @@ export class AnalysisProgressStore {
       record.properties.some(p=>p.state==="prerequisites_pending")?"dependencies_pending":
       record.experimentIds.length?"experiment_pending":"dependencies_pending";
   }
+  recordPreTriageDeferral(id:string,reason:string):boolean{
+    const record=this.records.get(id);
+    if(!record||record.lifecycle!=="queued")return false;
+    record.attempts=Math.max(1,record.attempts+1);
+    record.lifecycle="analysis_exhausted";
+    record.lastError=(reason||"deterministic_pre_triage: no supported security hypothesis").slice(0,500);
+    return true;
+  }
   markTerminalAssessment(id:string,reason?:string){
     const record=this.records.get(id);
     if(!record||record.lifecycle==="queued")throw new Error("ANALYSIS_CANDIDATE_NOT_PROCESSED: "+id);

@@ -6,6 +6,11 @@ umask 077
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 source "$ROOT/scripts/node-runtime.sh"
+SPECIALIST_ENV="${LOTUS_SPECIALIST_ROOT:-$HOME/.lotus-tools}/env.sh"
+if [[ -f "$SPECIALIST_ENV" ]]; then
+  # shellcheck disable=SC1090
+  source "$SPECIALIST_ENV"
+fi
 for exe in flock tee node; do
   command -v "$exe" >/dev/null 2>&1 || { echo "Missing dependency: $exe" >&2; exit 127; }
 done

@@ -402,6 +402,25 @@ try {
     assert.equal(res.message.content, '{"ok":true}');
   }
 
+  // Test F: hybrid mode routes high-priority financial leads and Qwen escalations to Gemini, while keeping standard leads on local Qwen
+  {
+    const hybridCfg = resolveGeminiAugmentConfig({
+      GEMINI_API_KEY: "test-placeholder-key",
+      GEMINI_AUGMENT_MODE: "hybrid",
+      GEMINI_AUGMENT_STAGES: "ANALYZE,EXPERIMENT,REVIEW",
+    });
+    assert.equal(hybridCfg.enabled, true);
+    assert.equal(hybridCfg.mode, "hybrid");
+    assert.equal(shouldUseGeminiForStage(hybridCfg, "ANALYZE", false, false), false,
+      "hybrid mode must keep routine/standard leads on local Qwen");
+    assert.equal(shouldUseGeminiForStage(hybridCfg, "ANALYZE", false, true), true,
+      "hybrid mode must route financial_high leads directly to Gemini");
+    assert.equal(shouldUseGeminiForStage(hybridCfg, "ANALYZE", true, false), true,
+      "hybrid mode must escalate to Gemini when Qwen struggles on a standard lead");
+    assert.equal(shouldUseGeminiForStage(hybridCfg, "READ", false, true), false,
+      "hybrid mode must respect GEMINI_AUGMENT_STAGES");
+  }
+
   console.log("GEMINI_CONTROLLER_AUGMENT_HOOK_TESTS_PASSED");
 } finally {
   setGeminiClientFactoryForTesting(null);

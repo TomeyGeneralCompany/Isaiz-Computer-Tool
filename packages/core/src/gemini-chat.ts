@@ -1,7 +1,7 @@
 import { GoogleGenAI, ThinkingLevel, type FunctionDeclaration } from "@google/genai";
 import type { ChatProgressOptions } from "./ollama-chat";
 
-export type GeminiAugmentMode = "fallback" | "stage";
+export type GeminiAugmentMode = "fallback" | "stage" | "hybrid";
 export type GeminiAugmentStage = "READ" | "ANALYZE" | "EXPERIMENT" | "REVIEW" | "REPORT" | "ALL";
 
 export interface GeminiAugmentConfig {
@@ -141,8 +141,8 @@ export function resolveGeminiAugmentConfig(
   }
 
   const rawMode = (env.GEMINI_AUGMENT_MODE || "fallback").trim().toLowerCase();
-  if (rawMode !== "fallback" && rawMode !== "stage") {
-    throw new Error(`GEMINI_AUGMENT_MODE must be "fallback" or "stage" (received "${rawMode}")`);
+  if (rawMode !== "fallback" && rawMode !== "stage" && rawMode !== "hybrid") {
+    throw new Error(`GEMINI_AUGMENT_MODE must be "fallback", "stage", or "hybrid" (received "${rawMode}")`);
   }
   const mode: GeminiAugmentMode = rawMode;
   const stages = parseStages(env.GEMINI_AUGMENT_STAGES);
@@ -216,12 +216,15 @@ export function shouldUseGeminiForStage(
   config: GeminiAugmentConfig,
   stage: string | null | undefined,
   escalatedFromQwen: boolean,
+  isHighPriorityLead = false,
 ): boolean {
   if (!config.enabled || !config.apiKey) return false;
   const normalized = (stage || "").trim().toUpperCase() as GeminiAugmentStage;
   const stageMatch = config.stages.has("ALL") || (normalized ? config.stages.has(normalized) : false);
   if (!stageMatch) return false;
-  return config.mode === "stage" ? true : escalatedFromQwen;
+  if (config.mode === "stage") return true;
+  if (config.mode === "hybrid") return escalatedFromQwen || isHighPriorityLead;
+  return escalatedFromQwen;
 }
 
 /** Strip Qwen-only control tokens while preserving all controller facts and schemas. */

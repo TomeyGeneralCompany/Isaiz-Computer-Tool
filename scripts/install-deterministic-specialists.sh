@@ -2,11 +2,19 @@
 # Deterministic specialist provisioning for the self-hosted LOTUS laptop.
 # Isolated from system Python, project node_modules, and the installed LOTUS instance.
 set -Eeuo pipefail
+MODE="full"
+for arg in "$@"; do
+  case "$arg" in
+    --core) MODE="core" ;;
+    --full) MODE="full" ;;
+    *) echo "Usage: $0 [--core|--full]" >&2; exit 2 ;;
+  esac
+done
 ROOT="${LOTUS_SPECIALIST_ROOT:-$HOME/.lotus-tools}"
 mkdir -p "$ROOT/bin" "$ROOT/downloads" "$ROOT/logs"
 LOG="$ROOT/logs/install.log"
 exec > >(tee -a "$LOG") 2>&1
-echo "[SPECIALIST_INSTALL] root=$ROOT"
+echo "[SPECIALIST_INSTALL] root=$ROOT mode=$MODE"
 export PATH="$ROOT/bin:$ROOT/python/bin:$HOME/.foundry/bin:$PATH"
 FAILURES=()
 fetch() { curl -fL --retry 4 --retry-delay 4 --connect-timeout 20 "$1" -o "$2"; }
@@ -17,6 +25,11 @@ attempt() {
   fi
 }
 setup_python() {
+  if [[ -x "$ROOT/python/bin/python3" ]] && "$ROOT/python/bin/python3" -c "import libcst, z3, tree_sitter, tree_sitter_python, tree_sitter_java, tree_sitter_javascript" >/dev/null 2>&1; then
+    ln -sf "$ROOT/python/bin/python3" "$ROOT/bin/python3"
+    echo "[SPECIALIST_CACHED] python-specialists already verified"
+    return 0
+  fi
   python3 -m venv "$ROOT/python"
   "$ROOT/python/bin/python" -m pip install --upgrade pip wheel
   "$ROOT/python/bin/python" -m pip install \
@@ -37,6 +50,12 @@ PY
 }
 setup_javaparser() {
   local jar="$ROOT/javaparser-core-3.26.3.jar" url="https://repo.maven.apache.org/maven2/com/github/javaparser/javaparser-core/3.26.3/javaparser-core-3.26.3.jar"
+  if [[ -s "$jar" ]] && command -v java >/dev/null 2>&1; then
+    export JAVAPARSER_JAR="$jar"
+    echo "$jar" > "$ROOT/javaparser-path.txt"
+    echo "[SPECIALIST_CACHED] javaparser already present at $jar"
+    return 0
+  fi
   fetch "$url" "$jar"
   local expected
   expected="$(curl -fsSL "$url.sha1" | tr -d '\r\n ')"
@@ -47,6 +66,10 @@ setup_javaparser() {
   echo "$jar" > "$ROOT/javaparser-path.txt"
 }
 setup_foundry() {
+  if [[ -x "$ROOT/bin/forge" ]] && "$ROOT/bin/forge" --version >/dev/null 2>&1; then
+    echo "[SPECIALIST_CACHED] foundry already verified ($("$ROOT/bin/forge" --version | head -n 1))"
+    return 0
+  fi
   local version="v1.10.0" base="https://github.com/foundry-rs/foundry/releases/download/v1.10.0"
   local file="$ROOT/downloads/foundry_${version}_linux_amd64.tar.gz"
   fetch "$base/foundry_${version}_linux_amd64.tar.gz" "$file"
@@ -87,8 +110,12 @@ setup_joern() {
 attempt python-specialists setup_python
 attempt javaparser setup_javaparser
 attempt foundry setup_foundry
-attempt mythril setup_mythril
-attempt joern setup_joern
+if [[ "$MODE" == "full" ]]; then
+  attempt mythril setup_mythril
+  attempt joern setup_joern
+else
+  echo "[SPECIALIST_SKIPPED] mythril,joern (mode=core; pass --full to install)"
+fi
 export MYTHRIL_BIN="$ROOT/mythril/bin/myth"
 export JOERN_HOME="$(cat "$ROOT/joern-path.txt" 2>/dev/null || echo "$ROOT/joern")"
 export JAVAPARSER_JAR="$(cat "$ROOT/javaparser-path.txt" 2>/dev/null || echo "$ROOT/javaparser-core-3.26.3.jar")"

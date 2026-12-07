@@ -32,8 +32,10 @@ jobs:
       AUTOHACK_SINGLE_BOUNTY_DIAGNOSTIC: '1'
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-      GEMINI_AUGMENT_MODE: fallback
+      GEMINI_AUGMENT_MODE: hybrid
       GEMINI_AUGMENT_STAGES: ANALYZE,EXPERIMENT,REVIEW
+      LOCAL_ANALYZE_DETERMINISTIC_PRETRIAGE: 'true'
+      LOCAL_ANALYZE_MAX_BATCHES: '12'
       GEMINI_THINKING_LEVEL: MEDIUM
       GEMINI_MIN_INTERVAL_MS: '5000'
       GEMINI_TIMEOUT_MS: '120000'
@@ -53,6 +55,14 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           npm ci
           bash scripts/install-reproduction-runtime.sh
+          bash scripts/install-deterministic-specialists.sh --core || true
+          SPECIALIST_ROOT="${LOTUS_SPECIALIST_ROOT:-$HOME/.lotus-tools}"
+          if [[ -f "$SPECIALIST_ROOT/env.sh" ]]; then
+            echo "$SPECIALIST_ROOT/bin" >> "$GITHUB_PATH"
+            echo "$SPECIALIST_ROOT/python/bin" >> "$GITHUB_PATH"
+            [[ -x "$SPECIALIST_ROOT/python/bin/python3" ]] && echo "LOTUS_PYTHON=$SPECIALIST_ROOT/python/bin/python3" >> "$GITHUB_ENV"
+            [[ -f "$SPECIALIST_ROOT/javaparser-path.txt" ]] && echo "JAVAPARSER_JAR=$(cat "$SPECIALIST_ROOT/javaparser-path.txt")" >> "$GITHUB_ENV"
+          fi
 
       - name: Start isolated Docker Ollama with Qwen3 4B
         run: |
