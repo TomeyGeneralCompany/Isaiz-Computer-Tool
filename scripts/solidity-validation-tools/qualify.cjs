@@ -1,7 +1,6 @@
 'use strict';
 // Qualification of the four libraries against repository-owned synthetic contracts.
 const assert = require('node:assert/strict');
-const { createRequire } = require('node:module');
 const { mkdtempSync, writeFileSync, readFileSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
@@ -9,8 +8,7 @@ const { execFileSync } = require('node:child_process');
 const { ASTReader, FunctionDefinition } = require('solc-typed-ast');
 const { findAll, astDereferencer } = require('solidity-ast/utils');
 const { UpgradeableContract } = require('@openzeppelin/upgrades-core');
-const runtime = createRequire(join(__dirname, '../reproduction-runtime/package.json'));
-const solc = runtime('solc_0_8_4');
+const solc = require('solc');
 const version = '0.8.4';
 const file = 'Fixture.sol';
 const header = '// SPDX-License-Identifier: MIT\npragma solidity 0.8.4;\n';
