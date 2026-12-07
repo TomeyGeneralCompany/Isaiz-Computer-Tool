@@ -1,0 +1,12 @@
+{
+  "name": "lotus-solidity-validation-tools",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local Solidity compiler-AST and contract validation libraries",
+  "dependencies": {
+    "solc-typed-ast": "20.0.9",
+    "solidity-ast": "0.4.62",
+    "@openzeppelin/upgrades-core": "1.48.0",
+    "eth-scribble": "0.7.10"
+  }
+}
