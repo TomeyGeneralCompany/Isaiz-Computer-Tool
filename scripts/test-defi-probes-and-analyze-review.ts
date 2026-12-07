@@ -591,4 +591,166 @@ contract MarketWithContractGuards is OwnableUpgradeable {
   }
 }
 
+// 8. Regression tests: ANALYZE required schema binding, non-evictable rejection feedback, per-lead retry cap, and long hypothesis cap
+{
+  // Over-600-char ANALYZE hypothesis is safely truncated instead of throwing invalid_json_action
+  const longHyp = "H".repeat(750);
+  const decodedLong = decodeAuditAction(
+    JSON.stringify({
+      action: "assess_lead",
+      leadId: "a".repeat(64),
+      path: "source-1/contracts/VaultA.sol",
+      query: "VaultA.deposit",
+      hypothesis: longHyp,
+      answer: "Detailed source-backed assessment of VaultA.deposit caller permissions.",
+    }),
+    true,
+    true,
+  );
+  assert.equal(decodedLong.hypothesis?.length, 600, "ANALYZE hypothesis >600 chars must be safely capped");
+
+  const tmp = await mkdtemp(join(tmpdir(), "autohack-analyze-loop-fix-"));
+  const prevUrl = process.env.AUTOHACK_OLLAMA_URL;
+  const seenAnalyzePrompts: string[] = [];
+  const seenLeadIds: string[] = [];
+  let sawRequiredFields = false;
+  let lead1Attempts = 0;
+  let lead2Assessed = false;
+  const finalSchema = {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      findings: { type: "array", items: { type: "object" } },
+      outcome: { type: "string" },
+      reason: { type: "string" },
+    },
+    required: ["findings", "outcome", "reason"],
+  };
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const c of req) body += c.toString();
+    const payload = JSON.parse(body);
+    res.setHeader("content-type", "application/json");
+    const enumActions: string[] = payload.format?.properties?.action?.enum || [];
+    const lastContent = String(payload.messages?.at(-1)?.content || "");
+    if (enumActions.includes("assess_lead")) {
+      const reqFields: string[] = payload.format?.required || [];
+      if (reqFields.includes("leadId") && reqFields.includes("hypothesis") &&
+          Array.isArray(payload.format?.properties?.path?.enum) &&
+          Array.isArray(payload.format?.properties?.query?.enum)) {
+        sawRequiredFields = true;
+      }
+      seenAnalyzePrompts.push(lastContent);
+      const leadId = payload.format?.properties?.leadId?.enum?.[0] || "";
+      const leadPath = payload.format?.properties?.path?.enum?.[0] || "";
+      const selector = payload.format?.properties?.query?.enum?.[0] || "";
+      seenLeadIds.push(leadId);
+      if (!seenLeadIds.length || leadId === seenLeadIds[0]) {
+        lead1Attempts++;
+        // Simulate stubborn model omitting hypothesis on lead #1 -> must trigger feedback banner and cap at 3 attempts
+        res.end(JSON.stringify({
+          message: {
+            role: "assistant",
+            content: JSON.stringify({
+              action: "assess_lead",
+              leadId,
+              path: leadPath,
+              query: selector,
+              hypothesis: "",
+              answer: "Attempting to assess without a falsifiable hypothesis string.",
+            }),
+          },
+        }));
+        return;
+      }
+      lead2Assessed = true;
+      res.end(JSON.stringify({
+        message: {
+          role: "assistant",
+          content: JSON.stringify({
+            action: "defer_lead",
+            leadId,
+            path: leadPath,
+            query: selector,
+            hypothesis: "none",
+            answer: "No unguarded state transition observed in the inspected function body.",
+          }),
+        },
+      }));
+      return;
+    }
+    if (enumActions.length === 1 && enumActions[0] === "finalize_analysis") {
+      res.end(JSON.stringify({
+        message: { role: "assistant", content: JSON.stringify({ action: "finalize_analysis", path: "", query: "", answer: "" }) },
+      }));
+      return;
+    }
+    res.end(JSON.stringify({
+      message: {
+        role: "assistant",
+        content: JSON.stringify({
+          action: "final",
+          path: "",
+          query: "",
+          answer: "",
+          result: { findings: [], outcome: "no_testable_candidate", reason: "No verified vulnerability." },
+        }),
+      },
+    }));
+  });
+  try {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    process.env.AUTOHACK_OLLAMA_URL = `http://127.0.0.1:${addr.port}/api/chat`;
+    const repoDir = join(tmp, "source-1");
+    await mkdir(join(repoDir, "contracts"), { recursive: true });
+    await writeFile(
+      join(repoDir, "contracts", "Alpha.sol"),
+      "pragma solidity 0.8.4;\ncontract Alpha {\n  uint256 public v;\n  function ping(uint256 a) external { v = a; }\n}\n",
+    );
+    await writeFile(
+      join(repoDir, "contracts", "Beta.sol"),
+      "pragma solidity 0.8.4;\ncontract Beta {\n  uint256 public w;\n  function pong(uint256 b) external { w = b; }\n}\n",
+    );
+    execFileSync("git", ["init", "-q", repoDir]);
+    execFileSync("git", ["-C", repoDir, "config", "user.email", "ci@example.com"]);
+    execFileSync("git", ["-C", repoDir, "config", "user.name", "CI"]);
+    execFileSync("git", ["-C", repoDir, "add", "."]);
+    execFileSync("git", ["-C", repoDir, "commit", "-q", "-m", "init"]);
+    const auditLog = join(tmp, "audit-loop.log");
+    process.env.LOCAL_ANALYZE_MODEL_TURNS = "10";
+    await runLocalAudit("Audit Alpha and Beta", auditLog, 25000, tmp, "mock", "Offline audit", {
+      maxTurns: 30,
+      numCtx: 8192,
+      numPredict: 512,
+      numThreads: 4,
+      productionWorkflow: true,
+      controllerIndex: true,
+      finalSchema,
+      initialSourcePaths: ["source-1/contracts/Alpha.sol", "source-1/contracts/Beta.sol"],
+      staticLeads: [
+        { path: "source-1/contracts/Alpha.sol", line: 4, rule: "source-review", message: "Check Alpha.ping" },
+        { path: "source-1/contracts/Beta.sol", line: 4, rule: "source-review", message: "Check Beta.pong" },
+      ],
+      verifyPython: async () => JSON.stringify({ status: "behavior_not_observed", behavior_observed: false }),
+      validateFinal: async () => null,
+    });
+    const logText = await readFile(auditLog, "utf8");
+    assert.equal(sawRequiredFields, true, "ANALYZE format must require leadId + hypothesis and pin path + query");
+    assert.equal(lead1Attempts, 3, "Stubborn lead #1 must be capped at 3 rejected attempts");
+    assert.ok(seenAnalyzePrompts[1]?.includes("PREVIOUS ATTEMPT REJECTED (1/3)"),
+      "Retry turn must retain non-evictable rejection feedback inside activeAnalyzeInstruction");
+    assert.equal(lead2Assessed, true, "Controller must advance to lead #2 after lead #1 exhausts retries");
+    assert.ok(logText.includes("[ANALYSIS_LEAD_RETRY_EXHAUSTED]"), "Audit log must record ANALYSIS_LEAD_RETRY_EXHAUSTED");
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    if (prevUrl === undefined) delete process.env.AUTOHACK_OLLAMA_URL;
+    else process.env.AUTOHACK_OLLAMA_URL = prevUrl;
+    delete process.env.LOCAL_ANALYZE_MODEL_TURNS;
+    await rm(tmp, { recursive: true, force: true });
+  }
+}
+
 console.log("DeFi probes, security classification, ANALYZE window & REVIEW anti-bias tests PASSED");

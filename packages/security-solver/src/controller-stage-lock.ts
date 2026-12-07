@@ -227,12 +227,12 @@ export class ControllerStageLock {
    this.candidates.delete(oldId);
    this.reviews.delete(oldId);
  }
- completeExperiments(certificate?:import('./deterministic/analysis-progress-store').LeadExperimentCertificate){
+ completeExperiments(certificate?:import('./deterministic/analysis-progress-store').LeadExperimentCertificate,allowPartial=false){
    if(this.stage!=='EXPERIMENT'||this.completedCount!==this.candidateCount)
      throw new Error('EXPERIMENTS_INCOMPLETE');
    // A selected queue is a subset of the immutable source inventory.
    // Reaching its end cannot discharge missing or inconclusive properties.
-   if(this.inventoryIds!==null&&this.inventoryIds.size>0&&this.analysisCertificate?.status!=='partial'){
+   if(!allowPartial&&this.inventoryIds!==null&&this.inventoryIds.size>0&&this.analysisCertificate?.status!=='partial'){
      const ids=[...this.inventoryIds].sort();
      const digest=createHash('sha256').update(JSON.stringify(ids)).digest('hex');
      const unavailable=certificate?.version===2?certificate.sourceUnavailable:0;

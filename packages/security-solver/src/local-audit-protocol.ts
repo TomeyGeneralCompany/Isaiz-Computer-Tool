@@ -44,6 +44,9 @@ export function decodeAuditAction(raw: string, allowProbe = false, allowAnalyze 
     if(record.query===undefined)record.query='';
     if(record.answer===undefined)record.answer='';
     if(['probe_intent','plan_probe','discover_experiment'].includes(String(record.action)) && record.hypothesis===undefined)record.hypothesis='';
+    if(isAnalyzeAction && typeof record.hypothesis === 'string' && record.hypothesis.length > 600) {
+      record.hypothesis = record.hypothesis.slice(0, 600);
+    }
   }
   if (Object.keys(record).some(key=>!["action","path","query","answer","offset","sequence","hypothesis","leadId","result"].includes(key))
       || !["action","path","query","answer"].every(key=>typeof record[key] === "string")

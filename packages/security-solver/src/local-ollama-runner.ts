@@ -369,7 +369,38 @@ export async function runLocalAudit(
   let analysisPerFileCap=4;
   let analysisTurnBudget=24;
   const analysisResults=new Map<string,DeterministicAnalysisResult>();
+  const MAX_ANALYZE_REJECTIONS_PER_LEAD=3;
+  const analyzeLeadRejections=new Map<string,number>();
+  let lastAnalyzeFeedback:{leadId:string;error:string;attempts:number}|null=null;
   const nextAnalysisPacket=()=>stageLock?.analysisLeads.find(x=>x.state.kind==='pending');
+  const recordAnalyzeRejection=async(leadId:string|undefined,error:string):Promise<boolean>=>{
+    const targetLead=leadId&&stageLock?.analysisLeads.find(x=>x.id===leadId&&x.state.kind==='pending')
+      ? leadId
+      : nextAnalysisPacket()?.id;
+    if(!targetLead)return false;
+    const attempts=(analyzeLeadRejections.get(targetLead)||0)+1;
+    analyzeLeadRejections.set(targetLead,attempts);
+    const cleanErr=error.slice(0,220);
+    lastAnalyzeFeedback={leadId:targetLead,error:cleanErr,attempts};
+    if(attempts>=MAX_ANALYZE_REJECTIONS_PER_LEAD && stageLock){
+      const packet=analysisPackets.get(targetLead);
+      const pending=stageLock.analysisLeads.find(x=>x.id===targetLead&&x.state.kind==='pending');
+      if(packet && pending){
+        stageLock.recordLeadAssessment(packet.id,{kind:'assessed',
+          sourceEvidence:[packet.sourceEvidence],
+          hypothesis:'No supported executable property',
+          disposition:'defer',
+          reason:('Controller deferred lead after '+attempts+' rejected model attempts: '+cleanErr).slice(0,700)},'controller');
+        lastAnalyzeFeedback=null;
+        await appendFile(logFile,'[ANALYSIS_LEAD_RETRY_EXHAUSTED] '+JSON.stringify({
+          leadId:packet.id,path:packet.path,selector:packet.selector,
+          attempts,lastError:cleanErr,
+          remainingPending:stageLock.analysisProgress.pendingIds.length})+'\n');
+        return true;
+      }
+    }
+    return false;
+  };
   // Current controller instruction is reconstructed from stage-owned state for
   // every inference, not carried as disposable conversational history.
   const analysisPacketPrompt=(excerptChars=1200)=>{
@@ -388,11 +419,15 @@ export async function runLocalAudit(
       sourceEvidence:packet.sourceEvidence,excerptStart:packet.excerptStart,
       sourceExcerpt:packet.sourceExcerpt.slice(0,usedChars),
       excerptTruncated:packet.truncated||packet.sourceExcerpt.length>usedChars};
-    return 'CURRENT ANALYZE TASK: Assess this pending source-grounded lead before finalizing. '+
+    const correctionBanner=(lastAnalyzeFeedback && lastAnalyzeFeedback.leadId===next.id)
+      ? 'PREVIOUS ATTEMPT REJECTED ('+lastAnalyzeFeedback.attempts+'/'+MAX_ANALYZE_REJECTIONS_PER_LEAD+'): '+
+        lastAnalyzeFeedback.error+'. Fix that exact field now (for assess_lead include hypothesis >=12 chars and answer >=20 chars; for defer_lead set hypothesis="none" and answer >=20 chars). '
+      : '';
+    return correctionBanner+'CURRENT ANALYZE TASK: Assess this pending source-grounded lead before finalizing. '+
       'Controller-verified identity and bounded source excerpt: '+JSON.stringify(evidence)+
       '. Reply using assess_lead with action, exact path, exact query (selector), exact leadId, '+
-      'falsifiable hypothesis, and source-specific answer; or defer_lead with that identity '+
-      'and concrete missing fixture/invariant in answer. '+
+      'falsifiable hypothesis (<=500 chars), and source-specific answer (>=20 chars); or defer_lead with that identity, '+
+      'hypothesis="none", and concrete missing fixture/invariant in answer (>=20 chars). '+
       'Use request_source_context when the bounded excerpt is insufficient. '+
       'discover_experiment is permitted only with the SAME pending leadId and a '+
       'source-derived, schema-valid solidity_sequence with an asserted security invariant. '+
@@ -2060,7 +2095,7 @@ export async function runLocalAudit(
               '; checkpoint '+analysisProgressStore.path);
           }
           limits.onCandidateCoverage?.(analysisProgressStore.counts);
-          stageLock.completeExperiments();
+          stageLock.completeExperiments(undefined,true);
           limits.onExperimentLedger?.({selected:stageLock.candidateCount,
             resolved:stageLock.completedCount,outcomes:stageLock.outcomeCounts});
           await appendFile(logFile,'[EXPERIMENT_COMPLETE] '+
@@ -2069,7 +2104,7 @@ export async function runLocalAudit(
           await appendFile(logFile,'[STAGE_UNLOCK] EXPERIMENT -> REVIEW\n');
           continue;
         }
-        stageLock.completeExperiments(adapter==="deterministic"?certificate:undefined);
+        stageLock.completeExperiments(certificate);
         limits.onExperimentLedger?.({selected:stageLock.candidateCount,
           resolved:stageLock.completedCount,outcomes:stageLock.outcomeCounts});
         await appendFile(logFile,'[EXPERIMENT_COMPLETE] '+
@@ -2209,10 +2244,30 @@ export async function runLocalAudit(
         delete analyzeProps.offset;
         const pendingLeadIds=stageLock.analysisProgress.pendingIds;
         const activeLead=nextAnalysisPacket();
-        if(activeLead?.id)analyzeProps.leadId={type:'string',enum:[activeLead.id]};
-        else if(pendingLeadIds.length)analyzeProps.leadId={type:'string',enum:pendingLeadIds};
-        else analyzeProps.leadId={type:'string'};
-        requestSchema={...requestSchema,properties:analyzeProps};
+        if(activeLead?.id){
+          analyzeProps.leadId={type:'string',enum:[activeLead.id]};
+          analyzeProps.path={type:'string',enum:[activeLead.path]};
+          analyzeProps.query={type:'string',enum:[activeLead.selector]};
+          analyzeProps.hypothesis={type:'string'};
+          const baseRequired=Array.isArray(requestSchema.required)?requestSchema.required:actionSchema.required;
+          requestSchema={...requestSchema,properties:analyzeProps,
+            required:[...new Set([...baseRequired,'leadId','hypothesis'])]};
+        } else if(pendingLeadIds.length){
+          analyzeProps.leadId={type:'string',enum:pendingLeadIds};
+          analyzeProps.hypothesis={type:'string'};
+          const baseRequired=Array.isArray(requestSchema.required)?requestSchema.required:actionSchema.required;
+          requestSchema={...requestSchema,properties:analyzeProps,
+            required:[...new Set([...baseRequired,'leadId','hypothesis'])]};
+        } else {
+          analyzeProps.action={type:'string',enum:['finalize_analysis']};
+          analyzeProps.path={type:'string',enum:['']};
+          analyzeProps.query={type:'string',enum:['']};
+          analyzeProps.answer={type:'string',enum:['']};
+          delete analyzeProps.leadId;
+          delete analyzeProps.hypothesis;
+          delete analyzeProps.sequence;
+          requestSchema={...requestSchema,properties:analyzeProps,required:['action','path','query','answer']};
+        }
       }
       if(structured && !requireInvestigationAfterEmpty && limits.finalSchema && (emptyFinals>=1 || invalidReviewFinals>=2 || invalidFinalFormats>=1 || !!workflow?.snapshot().verifiedEvidenceFocus || stageLock?.currentStage==='REVIEW' || stageLock?.currentStage==='REPORT') &&
          (!constraints?.action || constraints.action.includes('final'))) {
@@ -3156,17 +3211,18 @@ export async function runLocalAudit(
       if (structured) {
         let action;
         try {action = decodeAuditAction(message.content,!!limits.verifyPython,stageLock?.currentStage==='ANALYZE');}
-        catch {
+        catch (decodeErr) {
           if(stageLock?.currentStage==='ANALYZE' && analyzeModelPending){
             analyzeTurnsRemaining--;
             if(turnProvider==="ollama")geminiEscalationReason="qwen_invalid_json_analyze";
+            const decodeReason=String(decodeErr instanceof Error ? decodeErr.message : decodeErr).slice(0,180);
             await appendFile(logFile,'[ANALYSIS_EXPERIMENT_REJECTED] '+
-              JSON.stringify({reason:'invalid_json_action',remainingTurns:analyzeTurnsRemaining})+'\n');
+              JSON.stringify({reason:'invalid_json_action',error:decodeReason,remainingTurns:analyzeTurnsRemaining})+'\n');
+            await recordAnalyzeRejection(nextAnalysisPacket()?.id,'Invalid JSON action: '+decodeReason);
             if(analyzeTurnsRemaining>0) {
               messages.push({role:'user',content:
-                'Your ANALYZE action was invalid JSON or did not satisfy the action schema. '+
-                'Use discover_experiment with a real Contract.function, constructorArgs array, '+
-                'and steps using operation=send/call/observe/eth_balance, or finalize_analysis after examining all candidates. '+
+                'Your ANALYZE action was invalid JSON or did not satisfy the action schema ('+decodeReason+'). '+
+                'Reply with assess_lead or defer_lead matching the exact active leadId, path, query, hypothesis, and answer. '+
                 'Do not repeat malformed output. /no_think'});
               continue;
             }
@@ -3459,8 +3515,10 @@ export async function runLocalAudit(
               await appendFile(logFile,'[ANALYSIS_LEAD_REJECTED] '+JSON.stringify({
                 leadId:(action as typeof action & {leadId?:string}).leadId,path:action.path,query:action.query,
                 error,remainingTurns:analyzeTurnsRemaining})+'\n');
+              await recordAnalyzeRejection(leadId,error);
               messages.push({role:'user',content:'Rejected lead assessment: '+error+'. '+analysisPacketPrompt()});
             }else{
+              lastAnalyzeFeedback=null;
               stageLock.recordLeadAssessment(packet!.id,{kind:'assessed',
                 sourceEvidence:[packet!.sourceEvidence],
                 hypothesis:action.action==='defer_lead'?'No supported executable property':action.hypothesis!,
@@ -3541,9 +3599,14 @@ export async function runLocalAudit(
             }
           }
           if(acceptError && turnProvider==="ollama")geminiEscalationReason="qwen_experiment_rejected";
-          if(acceptError)await appendFile(logFile,'[ANALYSIS_EXPERIMENT_REJECTED] '+
-            JSON.stringify({path:action.path,selector:action.query,error:acceptError,
-              remainingTurns:analyzeTurnsRemaining})+'\n');
+          if(acceptError){
+            await appendFile(logFile,'[ANALYSIS_EXPERIMENT_REJECTED] '+
+              JSON.stringify({path:action.path,selector:action.query,error:acceptError,
+                remainingTurns:analyzeTurnsRemaining})+'\n');
+            await recordAnalyzeRejection(proposedLeadId,acceptError);
+          } else {
+            lastAnalyzeFeedback=null;
+          }
           messages.push({role:'user',content:acceptError
             ? 'discover_experiment rejected: '+acceptError+'. '+analysisPacketPrompt()
             : 'Accepted discover_experiment ('+action.query+'). Remaining ANALYZE turns: '+analyzeTurnsRemaining+'. '+analysisPacketPrompt()});

@@ -89,11 +89,64 @@ jobs:
             echo "SETUP_FAILED: ollama executable not available to runner service" | tee -a data/repair-feedback/setup.log
             exit 1
           fi
-          if ! ollama show qwen3:4b >/dev/null 2>&1; then
-            echo "SETUP_FAILED: Ollama qwen3:4b unavailable to runner service" | tee -a data/repair-feedback/setup.log
+          # Read only non-secret Ollama location settings from installed .env so
+          # the systemd runner queries the exact same Ollama daemon & model store.
+          read_env_var() {
+            python3 -c 'import sys; k=sys.argv[1]; lines=open(".env",encoding="utf-8").read().splitlines() if __import__("os").path.isfile(".env") else []; vals=[l.split("=",1)[1].strip().strip(chr(34)).strip(chr(39)) for l in lines if l.strip() and not l.strip().startswith("#") and "=" in l and l.split("=",1)[0].strip()==k]; print(vals[0] if vals else "")' "$1"
+          }
+          env_ollama_url="$(read_env_var AUTOHACK_OLLAMA_URL)"
+          env_ollama_host="$(read_env_var OLLAMA_HOST)"
+          env_ollama_models="$(read_env_var OLLAMA_MODELS)"
+          if [[ -n "$env_ollama_models" && -z "${OLLAMA_MODELS:-}" ]]; then
+            export OLLAMA_MODELS="$env_ollama_models"
+            echo "OLLAMA_MODELS=$OLLAMA_MODELS" >> "$GITHUB_ENV"
+          elif [[ -z "${OLLAMA_MODELS:-}" && -d /usr/share/ollama/.ollama/models && ! -d "$HOME/.ollama/models" ]]; then
+            export OLLAMA_MODELS="/usr/share/ollama/.ollama/models"
+            echo "OLLAMA_MODELS=$OLLAMA_MODELS" >> "$GITHUB_ENV"
+          fi
+          ollama_base="${env_ollama_host:-}"
+          if [[ -z "$ollama_base" && -n "$env_ollama_url" ]]; then
+            ollama_base="${env_ollama_url%/api/chat}"
+          fi
+          ollama_base="${ollama_base:-http://127.0.0.1:11434}"
+          if [[ "$ollama_base" != http://* && "$ollama_base" != https://* ]]; then
+            ollama_base="http://$ollama_base"
+          fi
+          export OLLAMA_HOST="$ollama_base"
+          echo "OLLAMA_HOST=$OLLAMA_HOST" >> "$GITHUB_ENV"
+          if ! curl -fsS --max-time 3 "${ollama_base}/api/tags" >/dev/null 2>&1; then
+            echo "Ollama daemon unreachable at ${ollama_base}; attempting local startup..." | tee -a data/repair-feedback/setup.log
+            if command -v systemctl >/dev/null 2>&1; then
+              systemctl --user start ollama >/dev/null 2>&1 || true
+            fi
+            if ! curl -fsS --max-time 3 "${ollama_base}/api/tags" >/dev/null 2>&1; then
+              nohup ollama serve >data/repair-feedback/ollama-serve.log 2>&1 &
+              echo "$!" > data/repair-feedback/ollama-serve.pid
+              echo "Started workflow-scoped ollama serve (pid $(cat data/repair-feedback/ollama-serve.pid))" | tee -a data/repair-feedback/setup.log
+            fi
+            for _ in $(seq 1 30); do
+              if curl -fsS --max-time 2 "${ollama_base}/api/tags" >/dev/null 2>&1; then break; fi
+              sleep 1
+            done
+          fi
+          if ! curl -fsS --max-time 3 "${ollama_base}/api/tags" >/dev/null 2>&1; then
+            echo "SETUP_FAILED: Ollama daemon unreachable at ${ollama_base}" | tee -a data/repair-feedback/setup.log
+            tail -n 30 data/repair-feedback/ollama-serve.log >> data/repair-feedback/setup.log 2>/dev/null || true
             exit 1
           fi
-          echo "SETUP_OK: dependencies, installed state and Ollama model available" | tee -a data/repair-feedback/setup.log
+          target_model="${LOCAL_OLLAMA_MODEL:-qwen3:4b}"
+          if ! ollama show "$target_model" >/dev/null 2>>data/repair-feedback/setup.log; then
+            echo "Model ${target_model} missing from Ollama at ${ollama_base}; pulling..." | tee -a data/repair-feedback/setup.log
+            if ! ollama pull "$target_model" >>data/repair-feedback/setup.log 2>&1; then
+              echo "SETUP_FAILED: Ollama ${target_model} pull failed at ${ollama_base}" | tee -a data/repair-feedback/setup.log
+              exit 1
+            fi
+          fi
+          if ! ollama show "$target_model" >/dev/null 2>>data/repair-feedback/setup.log; then
+            echo "SETUP_FAILED: Ollama ${target_model} unavailable to runner service at ${ollama_base}" | tee -a data/repair-feedback/setup.log
+            exit 1
+          fi
+          echo "SETUP_OK: dependencies, installed state and Ollama model (${target_model}) available at ${ollama_base}" | tee -a data/repair-feedback/setup.log
 
       - name: Run authorized real-world investigation
         id: hunt
@@ -137,6 +190,18 @@ jobs:
             data/repair-feedback/**
           retention-days: 30
           if-no-files-found: error
+
+      - name: Stop workflow-scoped Ollama daemon if started by this job
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f data/repair-feedback/ollama-serve.pid ]]; then
+            pid="$(cat data/repair-feedback/ollama-serve.pid || true)"
+            if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+              kill "$pid" 2>/dev/null || true
+            fi
+            rm -f data/repair-feedback/ollama-serve.pid
+          fi
 
       - name: Open actionable repair ticket on failure
         if: always()
