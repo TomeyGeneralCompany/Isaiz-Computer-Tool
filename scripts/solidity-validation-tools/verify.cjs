@@ -4,9 +4,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { createRequire } = require('node:module');
 const { inspectCompilerOutput, validateUpgradeLayout } = require('./compiler-validation.cjs');
-const solc = createRequire(path.join(__dirname, '../reproduction-runtime/package.json'))('solc');
+const solc = require('solc');
 const version = solc.version().split('+')[0];
 
 function compile(extra) {
