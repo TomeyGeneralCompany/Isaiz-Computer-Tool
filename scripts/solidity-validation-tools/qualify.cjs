@@ -55,6 +55,7 @@ console.log('[VALIDATION_READY] upgrades-core: append-only storage compatibility
 
 const temp = mkdtempSync(join(tmpdir(), 'lotus-validation-'));
 try {
+  writeFileSync(join(temp, 'package.json'), '{"name":"lotus-scribble-fixture","private":true}\n');
   const annotated = join(temp, 'Counter.sol');
   const instrumented = join(temp, 'Counter.instrumented.sol');
   writeFileSync(annotated, header + [

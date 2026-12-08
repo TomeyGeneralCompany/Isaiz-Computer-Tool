@@ -31,6 +31,7 @@ console.log('PASS: typed AST, declaration traversal, exact overload names and co
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lotus-validation-'));
 try {
+  fs.writeFileSync(path.join(dir, 'package.json'), '{"name":"lotus-scribble-fixture","private":true}\n');
   const fixture = path.join(dir, 'Counter.sol');
   fs.writeFileSync(fixture, 'pragma solidity 0.8.4;\ncontract Counter {\n /// #if_succeeds y == x;\n function identity(uint256 x) external pure returns(uint256 y) { return x; }\n}\n');
   const artifact = path.join(dir, 'instrumented.json');
