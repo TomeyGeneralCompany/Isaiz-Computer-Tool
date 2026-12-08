@@ -5,6 +5,7 @@ export class AuditAllowance {
   readonly hardDeadline: number;
   private spans = new Map<string, Array<[number, number]>>();
   private probes = new Set<string>();
+  private analyses = new Set<string>();
   private credits: number[] = [];
   constructor(readonly initialTurns:number, readonly started:number, readonly timeoutMs:number,
     readonly dynamic=false, readonly hardTurns=640, readonly unbounded=false) {
@@ -32,6 +33,11 @@ export class AuditAllowance {
   probe(key:string,turn:number) {
     if(this.probes.has(key))return;
     this.probes.add(key);
+    if(this.credits.at(-1)!==turn)this.credits.push(turn);
+  }
+  analysis(leadId:string,turn:number) {
+    if(!leadId || this.analyses.has(leadId))return;
+    this.analyses.add(leadId);
     if(this.credits.at(-1)!==turn)this.credits.push(turn);
   }
   extend(turn:number,now:number) {

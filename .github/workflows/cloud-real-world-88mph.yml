@@ -40,12 +40,29 @@ jobs:
       GEMINI_MIN_INTERVAL_MS: '5000'
       GEMINI_TIMEOUT_MS: '120000'
       GEMINI_FALLBACK_MODEL: gemini-3.1-flash-lite
+      GEMINI_MAX_CALLS_PER_RUN: '150'
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      - name: Restore cached core deterministic specialists
+        uses: actions/cache@v4
+        with:
+          path: ~/.lotus-tools
+          key: lotus-specialists-core-v1-${{ hashFiles('scripts/install-deterministic-specialists.sh') }}
+          restore-keys: |
+            lotus-specialists-core-v1-
+
+      - name: Restore and persist analysis checkpoints across cloud runs
+        uses: actions/cache@v4
+        with:
+          path: ~/.lotus-clone-analysis
+          key: lotus-analysis-88mph-${{ github.run_id }}
+          restore-keys: |
+            lotus-analysis-88mph-
 
       - name: Install dependencies and reproduction runtime
         run: |

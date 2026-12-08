@@ -48,4 +48,13 @@ assert.equal(repetitive.extend(79,96*60*60*1000),null,
   'Re-reading the same range is not progress and must not extend work');
 assert.ok(sourcePriority('contracts/Vault.sol')>sourcePriority('.solcover.js'));
 assert.ok(sourcePriority('src/Vault.sol')>sourcePriority('vendors/foo/tests/x.js'));
+const analyzeAllowance=new AuditAllowance(80,0,100000,true);
+for(let i=65;i<=75;i++)analyzeAllowance.analysis('lead-'+i,i);
+// Duplicate lead IDs must not earn extra credit.
+analyzeAllowance.analysis('lead-65',76);
+assert.equal(analyzeAllowance.snapshot().completedDistinctProbes,0,
+  'ANALYZE lead progress must not inflate completedDistinctProbes');
+assert.ok(analyzeAllowance.extend(75,50000),
+  'Verified ANALYZE lead dispositions must earn turn and deadline extensions for multi-batch sweeps');
+assert.equal(analyzeAllowance.turns,120);
 console.log('Progress extensions, repeated/overlapping reads, expiry and source priority PASSED');

@@ -1058,9 +1058,10 @@ export async function runLocalAudit(
       if(admitted===0)throw new Error("ANALYSIS_INVENTORY_STALLED: queued candidates could not be admitted");
       return;
     }
+    await renew(currentLoopTurn + 1);
     const aiReserveMs=Math.min(120_000,Math.max(5_000,Math.floor(timeoutMs*0.15)));
     const aiTimeBudgetOk=allowance.unbounded || Date.now() < allowance.deadline - aiReserveMs;
-    const aiTurnBudgetOk=currentLoopTurn + 8 < allowance.turns;
+    const aiTurnBudgetOk=allowance.unbounded || currentLoopTurn + 8 < allowance.turns;
     if(adapter!=="deterministic" && status==="complete" && analysisProgressStore.remaining>0 &&
        analyzeBatchesRunThisSession<maxAnalyzeBatches && aiTimeBudgetOk && aiTurnBudgetOk){
       analyzeLeadRejections.clear();
@@ -1374,6 +1375,8 @@ export async function runLocalAudit(
       dependencySnapshotsByRepository.set(repositoryRoot,loading);
       return loading;
     };
+    const dependencySnapshotsCache=new Map<string,{sourceKey:string;snapshots:SourceSnapshot[]}>();
+    const preAnalyzePlanningGraphCache=new Map<string,{sourceKey:string;graph:ProgramFactsGraph}>();
     const groundedControllerOptions=async(path:string,source:string,menu:SolidityProbeDeclaration[],options?:{skipFinancialInvariants?:boolean})=>{
       const sourceEntries=new Map(accessibleSoliditySources);
       sourceEntries.set(path,source);
@@ -1383,17 +1386,24 @@ export async function runLocalAudit(
         .map(([candidate,content])=>({
           path:candidate,content,sha256:createHash('sha256').update(content).digest('hex')
         }));
+      const repoSourceKey=acquiredSnapshots.map(s=>s.path+":"+s.sha256).sort().join("|");
       const targetRoot=resolve(root,path.split('/')[0]);
       let dependencySnapshots:SourceSnapshot[]=[];
-      try{
-        const realTargetRoot=await realpath(targetRoot);
-        if(realTargetRoot===root||!realTargetRoot.startsWith(root+sep))
-          throw new Error('Acquired repository root resolves outside the authorized workspace');
-        dependencySnapshots=await lockedSolidityDependencySnapshots(realTargetRoot,
-          new Map(acquiredSnapshots.map(snapshot=>[snapshot.path,snapshot.content])));
-      }catch(error){
-        await appendFile(logFile,'[LOCKED_SOLIDITY_DEPENDENCY_UNAVAILABLE] '+JSON.stringify({
-          repository:relative(root,targetRoot),reason:String((error as Error)?.message||error).slice(0,500)})+'\n');
+      const cachedDeps=dependencySnapshotsCache.get(repoPrefix);
+      if(cachedDeps && cachedDeps.sourceKey===repoSourceKey){
+        dependencySnapshots=cachedDeps.snapshots;
+      } else {
+        try{
+          const realTargetRoot=await realpath(targetRoot);
+          if(realTargetRoot===root||!realTargetRoot.startsWith(root+sep))
+            throw new Error('Acquired repository root resolves outside the authorized workspace');
+          dependencySnapshots=await lockedSolidityDependencySnapshots(realTargetRoot,
+            new Map(acquiredSnapshots.map(snapshot=>[snapshot.path,snapshot.content])));
+          dependencySnapshotsCache.set(repoPrefix,{sourceKey:repoSourceKey,snapshots:dependencySnapshots});
+        }catch(error){
+          await appendFile(logFile,'[LOCKED_SOLIDITY_DEPENDENCY_UNAVAILABLE] '+JSON.stringify({
+            repository:relative(root,targetRoot),reason:String((error as Error)?.message||error).slice(0,500)})+'\n');
+        }
       }
       // Package sources are dependency evidence only: planner entry points
       // remain bound to the acquired bounty target path and indexed selector.
@@ -1402,8 +1412,17 @@ export async function runLocalAudit(
       if(!revision)await appendFile(logFile,'[CONTROLLER_SCENARIO_REVISION_UNAVAILABLE] '+
         JSON.stringify({path})+'\n');
       const pathLeads=(limits.staticLeads||[]).filter(l=>l.path===path);
-      const planningGraph=deterministicProgramGraph||buildProgramFactsGraph({sources:snapshots,
-        staticLeads:limits.staticLeads||[]},createHostFactsAdapters());
+      let planningGraph=deterministicProgramGraph;
+      if(!planningGraph){
+        const cachedGraph=preAnalyzePlanningGraphCache.get(repoPrefix);
+        if(cachedGraph && cachedGraph.sourceKey===repoSourceKey){
+          planningGraph=cachedGraph.graph;
+        } else {
+          planningGraph=buildProgramFactsGraph({sources:snapshots,
+            staticLeads:limits.staticLeads||[]},createHostFactsAdapters());
+          preAnalyzePlanningGraphCache.set(repoPrefix,{sourceKey:repoSourceKey,graph:planningGraph});
+        }
+      }
       const grounded=controllerGroundedSolidityOptions(path,source,menu,snapshots,revision,
         pathLeads,options,planningGraph);
       const roleCandidate=privilegedSolidityCandidates.get(path);
@@ -1740,8 +1759,16 @@ export async function runLocalAudit(
         const solCandidateBuffer:Array<{id:string;plan:{action:'plan_probe';path:string;query:string;answer:string;hypothesis:string;sequence?:unknown}}>=[];
         const nonMockSolSummaries:Array<{path:string;unqueuedNonSetters:string[]}>=[];
         let totalUnqueuedNonSetters=0;
-        for(const path of [...new Set(limits.initialSourcePaths||[])].filter(p=>
-          /^source-[0-9]+\/.+\.(?:sol|java|py|js|mjs|cjs)$/.test(p))){
+        const preclassifyPaths=[...new Set(limits.initialSourcePaths||[])].filter(p=>
+          /^source-[0-9]+\/.+\.(?:sol|java|py|js|mjs|cjs)$/.test(p));
+        let preclassifyIdx=0;
+        for(const path of preclassifyPaths){
+          controller.signal.throwIfAborted();
+          preclassifyIdx++;
+          if(preclassifyIdx===1 || preclassifyIdx%10===0 || preclassifyIdx===preclassifyPaths.length){
+            await appendFile(logFile,'[ANALYSIS_PRECLASSIFY_PROGRESS] '+JSON.stringify({
+              completed:preclassifyIdx,total:preclassifyPaths.length,path})+'\n');
+          }
           let sourceClassification='indexed-options-built' as 'indexed-options-built'|'source-unavailable';
           try {
             const full=await safePath(path),source=await readFile(full,'utf8');
@@ -1944,11 +1971,15 @@ export async function runLocalAudit(
         const propertyConstructionFailures:Record<string,number>={};
         const propertyConstructionStartedAt=Date.now();
         let propertyConstructionCompleted=0;
+        const runFullPropertyCoveragePass=adapter==="deterministic" ||
+          process.env.LOTUS_FULL_PROPERTY_COVERAGE_PASS==="true";
         await appendFile(logFile,"[ANALYSIS_SOURCE_PROPERTY_PASS_STARTED] "+JSON.stringify({
           total:candidateQueue.inventory.length,
           sourceFiles:deterministicSourceSnapshots.length,
+          skipped:!runFullPropertyCoveragePass,
         })+"\n");
-        for(const lead of candidateQueue.inventory){
+        if(runFullPropertyCoveragePass)for(const lead of candidateQueue.inventory){
+          controller.signal.throwIfAborted();
           const menu=deterministicDeclarationsCache.get(lead.path)||[];
           try{
             const built=constructSolidityExperiments({
@@ -3706,8 +3737,11 @@ export async function runLocalAudit(
                 disposition:action.action==='defer_lead'?'defer':'test',
                 reason:action.answer.trim().slice(0,700)},'model');
               // A verified disposition is real forward progress: refund the
-              // action's turn so the batch window limits retries, not work.
+              // action's turn so the batch window limits retries, not work, and
+              // credit AuditAllowance so multi-batch AI sweeps can extend turns.
               analyzeTurnsRemaining++;
+              allowance.analysis(packet!.id,turn+1);
+              await renew(turn+1);
               await appendFile(logFile,'['+(action.action==='defer_lead'?'ANALYSIS_LEAD_DEFERRED':'ANALYSIS_LEAD_ASSESSED')+'] '+
                 JSON.stringify({leadId:packet!.id,path:packet!.path,selector:packet!.selector,
                   reason:action.answer.trim().slice(0,300),
@@ -3770,6 +3804,8 @@ export async function runLocalAudit(
                   // Accepted source-bound experiments replenish the batch
                   // window; only malformed or rejected work consumes it.
                   analyzeTurnsRemaining++;
+                  allowance.analysis(proposedLead!.id,turn+1);
+                  await renew(turn+1);
                   await appendFile(logFile,'[ANALYSIS_MODEL_EXPERIMENT_ADDED] '+JSON.stringify({
                     leadId:proposedLead!.id,experimentId:acceptedId,path:action.path,
                      selector:action.query,remainingTurns:analyzeTurnsRemaining})+'\n');
