@@ -236,6 +236,8 @@ function canonicalAbiType(type:any,sourceAst:any,depth=0,
 }
 
 function canonicalFunctionSignature(fn:any,sourceAst:any,acquiredAsts:AcquiredSourceAst[]=[{path:"",ast:sourceAst}],sourcePath=""):string|null {
+  if(fn.isReceiveEther)return "receive()";
+  if(fn.isFallback)return "fallback()";
   const inputs=(fn.parameters||[]).map((parameter:any)=>
     canonicalAbiType(parameter.typeName,sourceAst,0,acquiredAsts,sourcePath));
   return fn.name&&inputs.every(Boolean)?
@@ -260,8 +262,11 @@ function locateFunctionSpan(content:string,selector:string,sourceAst:any,
     node.type==="ContractDefinition"&&node.name===contractName);
   if(contracts.length!==1)return {reason:"function_contract_not_unique"};
   const declarations=(contracts[0].subNodes||[]).filter((node:any)=>
-    node.type==="FunctionDefinition"&&node.name===method&&!node.isConstructor&&
-    !node.isFallback&&!node.isReceiveEther);
+    node.type==="FunctionDefinition"&&!node.isConstructor&&(
+      (method==="receive"&&node.isReceiveEther===true)||
+      (method==="fallback"&&node.isFallback===true)||
+      (node.name===method&&!node.isFallback&&!node.isReceiveEther)
+    ));
   if(declarations.length===0)return {reason:"function_declaration_not_located"};
   const selected=exactSignature?
     declarations.filter((node:any)=>canonicalFunctionSignature(node,sourceAst,acquiredAsts,sourcePath)===selectorMethod):
@@ -294,7 +299,7 @@ function locateFunctionSpan(content:string,selector:string,sourceAst:any,
 export function reconcileStagedLeadSelectors(
   initial:ReadonlyMap<string,ReadonlySet<string>>,
   staged:readonly {plan:{path:string;query:string;answer:string}}[],
-  declarations:ReadonlyMap<string,readonly {selector:string;operation:string}[]>,
+  declarations:ReadonlyMap<string,readonly {selector:string;operation:string;inputs?:readonly string[]}[]>,
 ):Map<string,Set<string>> {
   const merged=new Map<string,Set<string>>(
     [...initial].map(([path,selectors])=>[path,new Set(selectors)]));
@@ -302,7 +307,10 @@ export function reconcileStagedLeadSelectors(
     if(plan.answer!=="solidity_sequence"||isTestOrMockContractPath(plan.path))
       continue;
     const menu=declarations.get(plan.path)||[];
-    if(!menu.some(d=>d.selector===plan.query&&d.operation==="send"))continue;
+    if(!menu.some(d=>d.operation==="send"&&(
+      d.selector===plan.query||
+      (Array.isArray(d.inputs)&&`${d.selector}(${d.inputs.join(",")})`===plan.query)
+    )))continue;
     const selectors=merged.get(plan.path)||new Set<string>();
     selectors.add(plan.query);
     merged.set(plan.path,selectors);
@@ -401,9 +409,10 @@ export function buildAnalysisCandidateQueue(
     const isExternalAdapter = isExternalAdapterOrMarketPath(item.path);
     const isCoreProtocolName = CORE_PROTOCOL_NAME_RE.test(item.path) && !isExternalAdapter;
     const inboundRefCount = fileInboundReferrers.get(item.path)?.size || 0;
-    const financialEntryCount = item.unqueuedSelectors.filter((sel) =>
-      FINANCIAL_ENTRYPOINT_RE.test(sel.split(".").pop() || ""),
-    ).length;
+    const financialEntryCount = item.unqueuedSelectors.filter((sel) => {
+      const m = (sel.split(".").pop() || "").split("(")[0];
+      return FINANCIAL_ENTRYPOINT_RE.test(m);
+    }).length;
 
     for (const selector of item.unqueuedSelectors) {
       if (!/^[a-f0-9]{40}$/.test(item.sourceCommit)) {

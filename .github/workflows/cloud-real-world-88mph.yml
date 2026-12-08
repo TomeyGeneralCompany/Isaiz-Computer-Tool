@@ -72,6 +72,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           npm ci
           bash scripts/install-reproduction-runtime.sh
+          bash scripts/install-solidity-validation-tools.sh
           bash scripts/install-deterministic-specialists.sh --core || true
           SPECIALIST_ROOT="${LOTUS_SPECIALIST_ROOT:-$HOME/.lotus-tools}"
           if [[ -f "$SPECIALIST_ROOT/env.sh" ]]; then

@@ -44,3 +44,15 @@ export {
   runJoernCpgAnalysis,
   type JoernRunResult,
 } from "./joern-adapter";
+export {
+  findSolidityValidationToolsDir,
+  isSolidityValidationToolsAvailable,
+  inspectSoliditySourceWithValidationTools,
+  resolveOverloadedSelectorsForSource,
+  instrumentSolidityWithScribble,
+  type CompilerDeclarationSummary,
+  type UpgradeSafetyReport,
+  type SolidityValidationInspectionResult,
+  type SolidityOverloadResolutionResult,
+  type ScribbleInstrumentationResult,
+} from "./solidity-validation-adapter";

@@ -60,6 +60,10 @@ jobs:
         run: npx tsx scripts/test-static-scanner-diagnostics.ts
       - name: Verify DeFi probes, ANALYZE hypothesis window, and REVIEW anti-bias
         run: npx tsx scripts/test-defi-probes-and-analyze-review.ts
+      - name: Install and verify Solidity validation tools wiring
+        run: |
+          bash scripts/install-solidity-validation-tools.sh
+          npx tsx scripts/test-solidity-validation-wiring.ts
       - name: Verify hunt capability, reachability and context management
         run: |
           npx tsx scripts/test-missing-source-loop.ts

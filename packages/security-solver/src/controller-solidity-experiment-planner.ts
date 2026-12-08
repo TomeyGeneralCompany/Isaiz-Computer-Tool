@@ -5830,10 +5830,14 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
         const targetFns=(contract.subNodes||[]).filter((fn:any)=>fn.type==='FunctionDefinition'&&
           fn.name===method&&fn.body&&['public','external'].includes(fn.visibility));
         const endpoints=rel.entrypoints.map(ep=>ep.slice(ep.lastIndexOf('.')+1));
-        const targetFn=targetFns.find((fn:any)=>endpoints.some(ep=>ep===canonicalFunctionIdentity(fn)||
+        const targetFn=(rawMethod.includes('(')
+          ? targetFns.find((fn:any)=>canonicalFunctionIdentity(fn)===rawMethod)
+          : undefined) || targetFns.find((fn:any)=>endpoints.some(ep=>ep===canonicalFunctionIdentity(fn)||
           ep===fn.name||ep.startsWith(fn.name+'(')));
         const targetDeclaration=input.declarations.find(declaration=>
-          declaration.selector===input.targetSelector&&declaration.operation==='send');
+          declaration.operation==='send'&&(
+            declaration.selector===input.targetSelector||
+            `${declaration.selector}(${declaration.inputs.join(',')})`===input.targetSelector));
         const targetSignature=targetFn?canonicalFunctionIdentity(targetFn):
           targetDeclaration?method+'('+targetDeclaration.inputs.join(',')+')':
           rawMethod.includes('(')?rawMethod:undefined;

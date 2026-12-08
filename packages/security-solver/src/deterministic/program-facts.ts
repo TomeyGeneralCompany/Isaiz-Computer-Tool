@@ -16,6 +16,7 @@ import { treeSitterFactsAdapter, isTreeSitterAvailable } from "./adapters/treesi
 import { javaParserFactsAdapter, isJavaParserAvailable } from "./adapters/javaparser-adapter";
 import { isMythrilAvailable } from "./adapters/mythril-adapter";
 import { isJoernAvailable } from "./adapters/joern-adapter";
+import { isSolidityValidationToolsAvailable } from "./adapters/solidity-validation-adapter";
 import type { SourceSnapshot, StaticLeadHint } from "../controller-solidity-experiment-planner";
 import {canonicalElementaryAbiType} from "../solidity-abi-types";
 
@@ -169,6 +170,7 @@ export const EXTERNAL_ADAPTER_CATALOG: readonly ExternalToolAdapterSpec[] = [
   { id: "javaparser", name: "JavaParser", role: "Java AST parsing & symbol resolution", license: "Apache-2.0", languages: ["java"], status: "integrated", probeCommand: ["java", "-version"] },
   { id: "mythril", name: "Mythril", role: "EVM bytecode symbolic execution", license: "MIT", languages: ["solidity"], status: "integrated", probeCommand: ["myth", "version"] },
   { id: "joern", name: "Joern", role: "Code property graphs & interprocedural taint", license: "Apache-2.0", languages: ["javascript", "python", "java"], status: "integrated", probeCommand: ["joern-parse", "--help"] },
+  { id: "solidity-validation-tools", name: "Solidity Validation Tools (solc-typed-ast, solidity-ast, upgrades-core, eth-scribble)", role: "Compiler-backed typed AST overload disambiguation, upgrade storage safety & Scribble instrumentation", license: "MIT/Apache-2.0", languages: ["solidity"], status: "integrated" },
 ];
 
 export interface AdapterAvailability {
@@ -189,6 +191,8 @@ export function detectAvailableAdapters(): AdapterAvailability[] {
       availableOnHost = isMythrilAvailable();
     } else if (spec.id === "joern") {
       availableOnHost = isJoernAvailable();
+    } else if (spec.id === "solidity-validation-tools") {
+      availableOnHost = isSolidityValidationToolsAvailable();
     } else if (spec.probeCommand) {
       try {
         execFileSync(spec.probeCommand[0], spec.probeCommand.slice(1), {

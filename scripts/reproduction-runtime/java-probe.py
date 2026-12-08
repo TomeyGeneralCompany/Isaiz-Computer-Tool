@@ -287,7 +287,7 @@ jvm = ['-Xmx128m', '-XX:ActiveProcessorCount=2', '-XX:+UseSerialGC']
 javac_jvm = ['-Xmx512m', '-XX:ActiveProcessorCount=2', '-XX:+UseSerialGC']
 compiled = subprocess.run(['/jdk/bin/javac', *['-J'+x for x in javac_jvm], '-proc:none', '-encoding', 'UTF-8',
                 '-classpath', os.pathsep.join([str(classes), *spec.get('javaClasspath', [])]), '-sourcepath', sourcepath, '-d', str(classes),
-                str(target), str(harness)], capture_output=True, timeout=15)
+                str(target), str(harness)], capture_output=True, timeout=30)
 if compiled.returncode:
     raise RuntimeError('TOMEY_JAVA_COMPILER_FAILURE: ' + compiled.stderr.decode(errors='replace')[:5000])
 if sequence_mode:

@@ -1,5 +1,12 @@
 name: Solidity validation dependencies
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'scripts/solidity-validation-tools/**'
+      - 'scripts/install-solidity-validation-tools.sh'
+      - '.github/workflows/solidity-validation-dependencies.yml'
   pull_request:
     paths:
       - 'scripts/solidity-validation-tools/**'

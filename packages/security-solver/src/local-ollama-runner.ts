@@ -24,7 +24,7 @@ import { SoliditySourceIndex } from "./solidity-source-index";
 import { allocateAuditContext, compactAuditContext, compactAuditContextWithRequiredTail, auditCheckpoint, fitAuditToolOutput, latestAuditExchangeStart } from "./audit-context";
 import { soliditySequenceSchema, soliditySequenceJsonSchema, type SoliditySequence } from "./solidity-sequence";
 import { readSourcePage, searchSourcePage, listSourcePage, pageOffset, type ReadSpan } from "./source-inspection";
-import { buildAnalysisCandidateQueue, reconcileStagedLeadSelectors, buildProgramFactsGraph, createHostFactsAdapters, detectAvailableAdapters, driveDeterministicAuditTurn, evaluateAnalysisLead, generateHypotheses, generateRelationalHypotheses, isTestOrMockContractPath, resolveLocalModelAdapter, runClosedLoopLeadAnalysis, type ClosedLoopLeadResult, type DeterministicAnalysisResult, type EscalationCache, type ProgramFactsGraph, type SecurityHypothesis } from "./deterministic";
+import { buildAnalysisCandidateQueue, reconcileStagedLeadSelectors, buildProgramFactsGraph, createHostFactsAdapters, detectAvailableAdapters, driveDeterministicAuditTurn, evaluateAnalysisLead, generateHypotheses, generateRelationalHypotheses, isTestOrMockContractPath, resolveLocalModelAdapter, resolveOverloadedSelectorsForSource, runClosedLoopLeadAnalysis, type ClosedLoopLeadResult, type DeterministicAnalysisResult, type EscalationCache, type ProgramFactsGraph, type SecurityHypothesis, type UpgradeSafetyReport } from "./deterministic";
 import { auditActionSchema, auditProtocolPrompt, decodeAuditAction } from "./local-audit-protocol";
 import { appendFileSync } from "node:fs";
 import { appendFile, mkdtemp, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
@@ -388,13 +388,14 @@ export async function runLocalAudit(
   };
   const leadDossierCache=new Map<string,LeadDossier>();
   const enrichedLeadIds=new Set<string>();
+  const solidityUpgradeSafetyByPath=new Map<string,UpgradeSafetyReport[]>();
   const buildLeadDossier=(packet:AnalysisPacket):LeadDossier=>{
     const cached=leadDossierCache.get(packet.id);
     if(cached)return cached;
     const invCand=analysisProgressStore?.candidates.find(c=>c.id===packet.id);
     const selShort=packet.selector.slice(packet.selector.lastIndexOf(".")+1).split("(")[0];
     const decls=deterministicDeclarationsCache.get(packet.path)||[];
-    const decl=decls.find(d=>d.selector===packet.selector) || decls.find(d=>d.selector.endsWith("."+selShort));
+    const decl=decls.find(d=>d.selector===packet.selector || `${d.selector}(${d.inputs.join(",")})`===packet.selector) || decls.find(d=>d.selector.endsWith("."+selShort));
     const abi=decl ? `${decl.selector}(${decl.inputs.join(",")}) [${decl.operation}]` : undefined;
     const siblingEntrypoints=decls
       .filter(d=>d.operation==="send" && d.selector!==packet.selector)
@@ -414,9 +415,16 @@ export async function runLocalAudit(
     const sinks=uniqSlice(symbolFacts
       .filter(f=>["value_transfer","mint_or_burn","privileged_primitive","initializer","sink_html","sink_path","sink_command","sink_sql","sink_deserialization"].includes(f.kind))
       .map(f=>`${f.kind}@L${f.line}:${f.detail.slice(0,70)}`),4);
-    const specialistSignals=uniqSlice(symbolFacts
-      .filter(f=>["smt_unsat_guard","smt_sat_witness","foundry_invariant_violated","foundry_property_held","symbolic_finding","taint_flow","property_counterexample"].includes(f.kind))
-      .map(f=>`${f.kind}[${f.adapter}]:${f.detail.slice(0,80)}`),4);
+    const contractShort=packet.selector.includes(".")?packet.selector.slice(0,packet.selector.lastIndexOf(".")):"";
+    const upgradeSignals=(solidityUpgradeSafetyByPath.get(packet.path)||[])
+      .filter(r=>!r.ok && (!contractShort || r.contract===contractShort))
+      .map(r=>`upgrade_safety[upgrades-core]:${r.contract}: ${r.explanation.replace(/\s+/g," ").slice(0,90)}`);
+    const specialistSignals=uniqSlice([
+      ...symbolFacts
+        .filter(f=>["smt_unsat_guard","smt_sat_witness","foundry_invariant_violated","foundry_property_held","symbolic_finding","taint_flow","property_counterexample"].includes(f.kind))
+        .map(f=>`${f.kind}[${f.adapter}]:${f.detail.slice(0,80)}`),
+      ...upgradeSignals,
+    ],4);
     const staticAlerts=uniqSlice((limits.staticLeads||[])
       .filter(s=>s.path===packet.path && (!s.message || s.message.includes(selShort) || (invCand?.staticLeadIds||[]).length>0))
       .map(s=>`${s.rule||s.engine||"static"}@L${s.line||0}:${(s.message||"").slice(0,70)}`),3);
@@ -1922,10 +1930,32 @@ export async function runLocalAudit(
           selectorsByPath,stagedPlans,deterministicDeclarationsCache);
         const commitByDir=new Map<string,string>();
         const candidateSourceItems:Array<{path:string;sourceCommit:string;sourceContent:string;unqueuedSelectors:string[]}>=[];
+        const validationStats={available:false,filesChecked:0,compilerCompiledFiles:0,overloadsDisambiguated:0,compilerDisambiguated:0,astDisambiguated:0,upgradeContractsChecked:0,upgradeSafetyFindings:0};
         for(const [itemPath,selSet] of completeSelectorsByPath.entries()){
+          controller.signal.throwIfAborted();
           const content=accessibleSoliditySources.get(itemPath);
-          const unqueuedSelectors=[...selSet];
+          let unqueuedSelectors=[...selSet];
           if(!content||!unqueuedSelectors.length)continue;
+          const menu=deterministicDeclarationsCache.get(itemPath)||[];
+          const resolved=resolveOverloadedSelectorsForSource({
+            filePath:itemPath,
+            sourceContent:content,
+            selectors:unqueuedSelectors,
+            menu,
+            allSources:deterministicSourceSnapshots,
+          });
+          validationStats.available=validationStats.available||resolved.available;
+          validationStats.filesChecked++;
+          if(resolved.compiled)validationStats.compilerCompiledFiles++;
+          validationStats.overloadsDisambiguated+=resolved.overloadsDisambiguated;
+          validationStats.compilerDisambiguated+=resolved.compilerDisambiguated;
+          validationStats.astDisambiguated+=resolved.astDisambiguated;
+          if(resolved.upgradeSafetyReports.length){
+            solidityUpgradeSafetyByPath.set(itemPath,resolved.upgradeSafetyReports);
+            validationStats.upgradeContractsChecked+=resolved.upgradeSafetyReports.length;
+            validationStats.upgradeSafetyFindings+=resolved.upgradeSafetyReports.filter(r=>!r.ok).length;
+          }
+          unqueuedSelectors=resolved.expandedSelectors;
           const full=await safePath(itemPath);
           const dirKey=dirname(full);
           let sourceCommit=commitByDir.get(dirKey)??'';
@@ -1942,6 +1972,7 @@ export async function runLocalAudit(
             unqueuedSelectors,
           });
         }
+        await appendFile(logFile,'[SOLIDITY_VALIDATION_TOOLS] '+JSON.stringify(validationStats)+'\n');
         const candidateQueueStartedAt=Date.now();
         await appendFile(logFile,'[ANALYSIS_CANDIDATE_QUEUE_STARTED] '+JSON.stringify({
           sourceItems:candidateSourceItems.length,

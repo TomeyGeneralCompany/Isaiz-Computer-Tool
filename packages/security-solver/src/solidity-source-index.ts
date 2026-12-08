@@ -274,7 +274,25 @@ export class SoliditySourceIndex {
       if(node.type==='FunctionDefinition')functions.push({fn:node});
       if(node.type==='ContractDefinition')for(const member of node.subNodes)if(member.type==='FunctionDefinition')functions.push({fn:member as FunctionDefinition,owner:node});
     }
-    const selected=functions.filter(({fn,owner})=>selector==='s'+bounds(fn)[0] || selector===(owner?owner.name+'.':'')+label(fn));
+    const fnAbiSig=(fn:FunctionDefinition)=>{
+      const params=(fn.parameters||[]).map((p:any)=>{
+        const tn=p?.typeName;
+        if(!tn)return '?';
+        if(tn.type==='ElementaryTypeName')return canonicalElementaryAbiType(String(tn.name||''))||'?';
+        if(tn.type==='ArrayTypeName'&&tn.baseTypeName?.type==='ElementaryTypeName'){
+          const base=canonicalElementaryAbiType(String(tn.baseTypeName.name||''));
+          const len=tn.length?.number??tn.length?.value;
+          return base?(len===undefined||len===null?base+'[]':base+'['+String(len)+']'):'?';
+        }
+        return '?';
+      });
+      return params.includes('?')?null:label(fn)+'('+params.join(',')+')';
+    };
+    const selected=functions.filter(({fn,owner})=>{
+      const prefix=owner?owner.name+'.':'';
+      const exact=fnAbiSig(fn);
+      return selector==='s'+bounds(fn)[0] || selector===prefix+label(fn) || (exact!==null && selector===prefix+exact);
+    });
     if(selected.length!==1)throw new Error('Function missing or overloaded; use an exact function ID from outline_solidity');
     const {fn,owner}=selected[0];
     const unresolved=new Set<string>();
