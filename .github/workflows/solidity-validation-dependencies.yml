@@ -1,0 +1,32 @@
+name: Solidity validation dependencies
+on:
+  pull_request:
+    paths:
+      - 'scripts/solidity-validation-tools/**'
+      - 'scripts/install-solidity-validation-tools.sh'
+      - '.github/workflows/solidity-validation-dependencies.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install new validation libraries
+        run: bash scripts/install-solidity-validation-tools.sh
+      - name: Exercise the four libraries on owned fixtures
+        run: |
+          node scripts/solidity-validation-tools/qualify.cjs
+          node scripts/solidity-validation-tools/verify.cjs
+      - name: Preserve resolved dependency lockfile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: solidity-validation-lockfile
+          path: scripts/solidity-validation-tools/package-lock.json
+          if-no-files-found: warn
