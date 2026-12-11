@@ -7,8 +7,8 @@
  */
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { FactSeverity, ProgramFact } from "../program-facts";
 
@@ -30,7 +30,21 @@ export interface MythrilAnalysisResult {
 }
 
 function mythBinary(): string {
-  return process.env.MYTHRIL_BIN?.trim() || "myth";
+  const configured = process.env.MYTHRIL_BIN?.trim();
+  if (configured && existsSync(configured)) return configured;
+  const specialistRoot = process.env.LOTUS_SPECIALIST_ROOT?.trim() || join(homedir(), ".lotus-tools");
+  const pathFile = join(specialistRoot, "mythril-path.txt");
+  if (existsSync(pathFile)) {
+    try {
+      const recorded = readFileSync(pathFile, "utf8").trim();
+      if (recorded && existsSync(recorded)) return recorded;
+    } catch {
+      // ignore unreadable hint file
+    }
+  }
+  const isolated = join(specialistRoot, "mythril", "bin", "myth");
+  if (existsSync(isolated)) return isolated;
+  return configured || "myth";
 }
 
 export function isMythrilAvailable(): boolean {

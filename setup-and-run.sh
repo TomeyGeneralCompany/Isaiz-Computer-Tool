@@ -23,6 +23,10 @@ echo "Installing locked Node dependencies for the selected runtime..."
 npm ci
 echo "Installing and checking source reproduction prerequisites..."
 bash "$ROOT/scripts/install-reproduction-runtime.sh"
+if [[ -f "$ROOT/scripts/install-deterministic-specialists.sh" && "${LOTUS_SKIP_SPECIALISTS:-false}" != "true" ]]; then
+  echo "Installing core deterministic specialists (Z3, LibCST, Tree-sitter, JavaParser, Foundry)..."
+  bash "$ROOT/scripts/install-deterministic-specialists.sh" --core || echo "Core specialist provisioning incomplete (non-fatal; core pipeline remains usable)." >&2
+fi
 if [[ ! -f .env ]]; then
   echo "No .env in this checkout. Checking for the existing local installation..." >&2
   ORIGINAL="$HOME/isaiz-bugbounty/autohack/.env"

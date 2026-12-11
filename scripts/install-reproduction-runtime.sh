@@ -36,3 +36,4 @@ javac -version
 
 bash "$ROOT/scripts/install-qwen-agent.sh"
 bash "$ROOT/scripts/install-static-analysis.sh"
+bash "$ROOT/scripts/install-solidity-validation-tools.sh"

@@ -7,8 +7,8 @@
  * Spring/JAX-RS annotations, auth guards, dangerous sinks, and call edges.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import type {
   AdapterExtractionInput,
@@ -22,8 +22,21 @@ import type {
 } from "../program-facts";
 
 export function findJavaParserJar(): string | null {
+  const specialistRoot = process.env.LOTUS_SPECIALIST_ROOT?.trim() || join(homedir(), ".lotus-tools");
+  let recordedJar: string | undefined;
+  const pathFile = join(specialistRoot, "javaparser-path.txt");
+  if (existsSync(pathFile)) {
+    try {
+      recordedJar = readFileSync(pathFile, "utf8").trim() || undefined;
+    } catch {
+      // ignore unreadable hint file
+    }
+  }
   const candidates = [
     process.env.JAVAPARSER_JAR?.trim(),
+    recordedJar,
+    join(specialistRoot, "javaparser-core-3.26.3.jar"),
+    join(specialistRoot, "javaparser-core.jar"),
     join(process.cwd(), ".lotus-tools/javaparser-core.jar"),
     "/tmp/lotus-tools/javaparser-core.jar",
     "/opt/lotus-tools/javaparser-core.jar",
@@ -36,9 +49,10 @@ export function findJavaParserJar(): string | null {
 
 function findJavaScriptPath(): string | null {
   const candidates = [
+    process.env.PROJECT_ROOT ? join(process.env.PROJECT_ROOT, "scripts/adapters/JavaParserFacts.java") : "",
     join(process.cwd(), "scripts/adapters/JavaParserFacts.java"),
     resolve(process.cwd(), "../../scripts/adapters/JavaParserFacts.java"),
-  ];
+  ].filter(Boolean);
   for (const c of candidates) {
     if (existsSync(c)) return c;
   }

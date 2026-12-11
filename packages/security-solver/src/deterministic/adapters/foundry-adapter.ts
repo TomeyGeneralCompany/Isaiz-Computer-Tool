@@ -7,8 +7,8 @@
  */
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { ProgramFact } from "../program-facts";
 
@@ -57,9 +57,22 @@ interface Vm {
 }
 `;
 
+export function forgeBinary(): string {
+  const configured = process.env.FORGE_BIN?.trim();
+  if (configured && existsSync(configured)) return configured;
+  const specialistRoot = process.env.LOTUS_SPECIALIST_ROOT?.trim() || join(homedir(), ".lotus-tools");
+  for (const candidate of [
+    join(specialistRoot, "bin", "forge"),
+    join(homedir(), ".foundry", "bin", "forge"),
+  ]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return "forge";
+}
+
 export function isFoundryAvailable(): boolean {
   try {
-    execFileSync("forge", ["--version"], { stdio: "ignore", timeout: 4000 });
+    execFileSync(forgeBinary(), ["--version"], { stdio: "ignore", timeout: 4000 });
     return true;
   } catch {
     return false;
@@ -157,7 +170,7 @@ export function runFoundrySolidityTest(req: FoundryProbeRequest): FoundryProbeRe
     writeFileSync(join(testDir, "LotusProbe.t.sol"), req.testContractSource, "utf8");
 
     const forgeArgs = ["test", "--json", ...(offline ? ["--offline"] : [])];
-    const proc = spawnSync("forge", forgeArgs, {
+    const proc = spawnSync(forgeBinary(), forgeArgs, {
       cwd: tmp,
       encoding: "utf8",
       timeout: req.timeoutMs ?? 60_000,

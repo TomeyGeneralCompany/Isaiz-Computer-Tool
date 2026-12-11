@@ -22,6 +22,23 @@ for tool in ("node", "npm", "python3", "git", "ollama", "bwrap", "podman", "dock
 checks["node_modules"] = (ROOT / "node_modules").is_dir()
 checks["runtime_env"] = (ROOT / ".env").is_file()
 checks["database_directory"] = (ROOT / "data").is_dir()
+specialist_root = Path(os.environ.get("LOTUS_SPECIALIST_ROOT") or (Path.home() / ".lotus-tools"))
+checks["reproduction_runtime"] = (ROOT / "scripts/reproduction-runtime/node_modules").is_dir()
+checks["solidity_validation_tools"] = all(
+    (ROOT / "scripts/solidity-validation-tools/node_modules" / pkg / "package.json").is_file()
+    for pkg in ("solc-typed-ast", "solidity-ast", "@openzeppelin/upgrades-core", "eth-scribble")
+)
+checks["static_analysis_venv"] = {
+    "semgrep": (ROOT / ".venv-static/bin/semgrep").is_file(),
+    "slither": (ROOT / ".venv-static/bin/slither").is_file(),
+    "solc_0_8_30": (ROOT / ".venv-static/solc-0.8.30").is_file(),
+}
+checks["deterministic_specialists"] = {
+    "env_sh": (specialist_root / "env.sh").is_file(),
+    "python": (specialist_root / "python/bin/python3").is_file(),
+    "forge": (specialist_root / "bin/forge").is_file() or bool(shutil.which("forge")),
+    "javaparser": (specialist_root / "javaparser-path.txt").is_file() or (specialist_root / "javaparser-core-3.26.3.jar").is_file(),
+}
 checks["workers"] = {
     name: (STAGE / relative).is_file()
     for name, relative in {

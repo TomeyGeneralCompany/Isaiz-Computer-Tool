@@ -16,6 +16,8 @@ import { treeSitterFactsAdapter, isTreeSitterAvailable } from "./adapters/treesi
 import { javaParserFactsAdapter, isJavaParserAvailable } from "./adapters/javaparser-adapter";
 import { isMythrilAvailable } from "./adapters/mythril-adapter";
 import { isJoernAvailable } from "./adapters/joern-adapter";
+import { isFoundryAvailable } from "./adapters/foundry-adapter";
+import { pythonRuntimeCommand } from "./adapters/python-runtime";
 import { isSolidityValidationToolsAvailable } from "./adapters/solidity-validation-adapter";
 import type { SourceSnapshot, StaticLeadHint } from "../controller-solidity-experiment-planner";
 import {canonicalElementaryAbiType} from "../solidity-abi-types";
@@ -187,6 +189,8 @@ export function detectAvailableAdapters(): AdapterAvailability[] {
     let availableOnHost = false;
     if (spec.id === "javaparser") {
       availableOnHost = isJavaParserAvailable();
+    } else if (spec.id === "foundry") {
+      availableOnHost = isFoundryAvailable();
     } else if (spec.id === "mythril") {
       availableOnHost = isMythrilAvailable();
     } else if (spec.id === "joern") {
@@ -194,8 +198,16 @@ export function detectAvailableAdapters(): AdapterAvailability[] {
     } else if (spec.id === "solidity-validation-tools") {
       availableOnHost = isSolidityValidationToolsAvailable();
     } else if (spec.probeCommand) {
+      const root = process.env.PROJECT_ROOT || process.cwd();
+      let cmd = spec.probeCommand[0];
+      if (cmd === "python3") {
+        cmd = pythonRuntimeCommand();
+      } else if (cmd === "semgrep" || cmd === "slither") {
+        const venvBin = join(root, ".venv-static", "bin", cmd);
+        if (existsSync(venvBin)) cmd = venvBin;
+      }
       try {
-        execFileSync(spec.probeCommand[0], spec.probeCommand.slice(1), {
+        execFileSync(cmd, spec.probeCommand.slice(1), {
           stdio: "ignore",
           timeout: 2500,
         });

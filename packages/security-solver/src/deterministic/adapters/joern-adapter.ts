@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type {
   AdapterExtractionInput,
@@ -26,14 +26,27 @@ function joernBin(name: "joern" | "joern-parse"): string {
     const candidate = join(home, name);
     if (existsSync(candidate)) return candidate;
   }
+  const specialistRoot = process.env.LOTUS_SPECIALIST_ROOT?.trim() || join(homedir(), ".lotus-tools");
+  const pathFile = join(specialistRoot, "joern-path.txt");
+  if (existsSync(pathFile)) {
+    try {
+      const recordedDir = readFileSync(pathFile, "utf8").trim();
+      if (recordedDir && existsSync(join(recordedDir, name))) return join(recordedDir, name);
+    } catch {
+      // ignore unreadable hint file
+    }
+  }
+  const binCandidate = join(specialistRoot, "bin", name);
+  if (existsSync(binCandidate)) return binCandidate;
   return name;
 }
 
 function findJoernScript(): string | null {
   const candidates = [
+    process.env.PROJECT_ROOT ? join(process.env.PROJECT_ROOT, "scripts/adapters/joern_cpg_facts.sc") : "",
     join(process.cwd(), "scripts/adapters/joern_cpg_facts.sc"),
     resolve(process.cwd(), "../../scripts/adapters/joern_cpg_facts.sc"),
-  ];
+  ].filter(Boolean);
   for (const c of candidates) {
     if (existsSync(c)) return c;
   }

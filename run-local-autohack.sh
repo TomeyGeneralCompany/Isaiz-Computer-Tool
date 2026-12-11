@@ -6,6 +6,11 @@ cd "$ROOT"
 if [[ -f "$ROOT/.autohack-brand/banner.sh" ]]; then
   bash "$ROOT/.autohack-brand/banner.sh"
 fi
+SPECIALIST_ENV="${LOTUS_SPECIALIST_ROOT:-$HOME/.lotus-tools}/env.sh"
+if [[ -f "$SPECIALIST_ENV" ]]; then
+  # shellcheck disable=SC1090
+  source "$SPECIALIST_ENV"
+fi
 source "$ROOT/scripts/node-runtime.sh"
 command -v flock >/dev/null 2>&1 || { echo "flock (util-linux) is required." >&2; exit 127; }
 mkdir -p data
