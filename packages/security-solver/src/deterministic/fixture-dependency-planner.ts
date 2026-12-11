@@ -1320,16 +1320,35 @@ export function verifyCanonicalInheritedPackageMethod(
     base,[match[1]],source.path,contractName,sources).ok);
 }
 
-export function resolveSourceFixtureDependencies(
-  target:SourceSnapshot,contractName:string,sources:readonly SourceSnapshot[],
-  limits:Readonly<{maxDepth?:number;maxNodes?:number;choiceByType?:Readonly<Record<string,string>>}>={},
-):FixtureResolution {
-  const ast=astOf(target);
-  const targetNode=(ast?.children||[]).find((n:any)=>n.type==="ContractDefinition"&&n.name===contractName);
-  if(!targetNode)return {status:"unresolved",missingDependencies:["target_contract_not_found"],attemptedResolvers:[],witnesses:[]};
+interface FixtureCorpusIndex {
+  scanned:ContractEntry[];
+  concreteEntries:ContractEntry[];
+  classifyUserType:(source:SourceSnapshot,node:any,typ:string)=>"contract"|"value"|"unknown";
+  sourceTypePath:(owner:SourceSnapshot,typeName:string)=>string|null;
+  typeKey:(owner:SourceSnapshot,typeName:string)=>string;
+  receiverTypeKey:(owner:SourceSnapshot,typeName:string)=>string;
+  extendsType:(node:any,typ:string,seen?:Set<string>)=>boolean;
+  methodsByType:Map<string,Set<string>>;
+}
+const fixtureCorpusIndexCache=new Map<string,FixtureCorpusIndex>();
+function getFixtureCorpusIndex(sources:readonly SourceSnapshot[]):FixtureCorpusIndex {
+  let inventoryDigest=receiverAbiInventoryDigestCache.get(sources as object);
+  if(!inventoryDigest){
+    inventoryDigest=createHash("sha256").update(JSON.stringify(
+      [...sources].map(src=>[src.path,src.sha256]).sort(([a],[b])=>a.localeCompare(b))
+    )).digest("hex");
+    receiverAbiInventoryDigestCache.set(sources as object,inventoryDigest);
+  }
+  const cached=fixtureCorpusIndexCache.get(inventoryDigest);
+  if(cached){
+    fixtureCorpusIndexCache.delete(inventoryDigest);
+    fixtureCorpusIndexCache.set(inventoryDigest,cached);
+    return cached;
+  }
   const scanned:ContractEntry[]=sources.flatMap(source=>{const parsed=astOf(source);
     return (parsed?.children||[]).filter((node:any)=>node.type==="ContractDefinition").map((node:any)=>({source,node}));
   });
+  const concreteEntries=scanned.filter(({node,source})=>isConcrete(node)&&!isDeclaredAbstract(source,node));
   // UserDefinedTypeName includes contracts, libraries, structs, enums and
   // user-defined value types. Resolve the actual declaration class before
   // constructing an EVM deployment edge. A missing/ambiguous symbol stays
@@ -1463,43 +1482,20 @@ export function resolveSourceFixtureDependencies(
     }
     return false;
   };
-  const attempts:string[]=[],missing:string[]=[],witnesses:FixtureSourceWitness[]=[],bindings:VerifiedDependencyBinding[]=[];
-  const implementationChoices:Record<string,string>={};
-  const ambiguousImplementations:Array<{typeName:string;candidates:Array<{path:string;contract:string;sourceSha256:string}>}>=[];
-  const deployments:PreparedDeployment[]=[],initializers:PreparedInitializerOperation[]=[];
-  const substitutions:Record<string,string>={};
-  const visited=new Map<string,string>(),stack=new Set<string>();
-  let nextDeploymentId=1;
-  const targetConstructorParams=ctorOf(targetNode)?.parameters||[];
-  const targetBindings=initializerStateBindings(targetNode,target,sources)
-    .filter(binding=>{
-      if(binding.kind==="initializer")return true;
-      const parameter=targetConstructorParams.find((p:any)=>
-        String(p.name||"")===binding.parameter);
-      const raw=parameter?.typeName?.type==="ElementaryTypeName"?
-        String(parameter.typeName.name||""):"";
-      // Address-to-interface casts in the target constructor are dependency
-      // edges. Keep the existing dedicated ERC20 token fixture route intact;
-      // generic token deployment remains owned by that source-proven path.
-      return /^(?:address|address payable)$/.test(raw)&&
-        !/^(?:I?ERC20(?:Upgradeable|Detailed|Burnable|Mintable)?|ICERC20|ICrERC20|ICToken)$/i
-          .test(binding.typeName);
-    });
-  // Source-referenced constructor-injected dependencies must also contribute
-  // receiver ABI requirements to implementation disambiguation.
-  const constructorDemands=new Map<string,string[]>();
-  for(const p of ctorOf(targetNode)?.parameters||[]){
-    if(p.typeName?.type!=="UserDefinedTypeName"||!p.name)continue;
-    const name=String(p.name);
-    if(!/^[A-Za-z_]\w*$/.test(name))continue;
-    constructorDemands.set(receiverTypeKey(target,typeOf(p.typeName)),[...new Set([...target.content.matchAll(
-      new RegExp("\\b"+name+"\\s*\\.\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*\\(","g")
-    )].map(m=>m[1]))]);
-  }
+
+  const strippedContentByPath=new Map<string,string>();
+  const strippedContent=(source:SourceSnapshot):string=>{
+    const key=source.path+":"+source.sha256;
+    const hit=strippedContentByPath.get(key);
+    if(hit!==undefined)return hit;
+    const stripped=source.content.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g,"");
+    strippedContentByPath.set(key,stripped);
+    return stripped;
+  };
   const methodsByType=new Map<string,Set<string>>();
   const recordReceiverMethods=(source:SourceSnapshot,typeName:string,receiver:string,ownerNode?:any)=>{
     if(!typeName||! /^[A-Za-z_]\w*$/.test(receiver))return;
-    const text=source.content.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g,"");
+    const text=strippedContent(source);
     const calls=[...text.matchAll(new RegExp("\\b"+receiver+
       "\\s*\\.\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*\\(","g"))]
       .map(match=>String(match[1]));
@@ -1568,6 +1564,54 @@ export function resolveSourceFixtureDependencies(
     for(const binding of initializerStateBindings(entry.node,entry.source,sources))
       recordReceiverMethods(entry.source,binding.typeName,binding.receiver,entry.node);
   }
+  const index:FixtureCorpusIndex={scanned,concreteEntries,classifyUserType,sourceTypePath,typeKey,receiverTypeKey,extendsType,methodsByType};
+  if(fixtureCorpusIndexCache.size>=16)
+    fixtureCorpusIndexCache.delete(fixtureCorpusIndexCache.keys().next().value!);
+  fixtureCorpusIndexCache.set(inventoryDigest,index);
+  return index;
+}
+
+export function resolveSourceFixtureDependencies(
+  target:SourceSnapshot,contractName:string,sources:readonly SourceSnapshot[],
+  limits:Readonly<{maxDepth?:number;maxNodes?:number;choiceByType?:Readonly<Record<string,string>>}>={},
+):FixtureResolution {
+  const ast=astOf(target);
+  const targetNode=(ast?.children||[]).find((n:any)=>n.type==="ContractDefinition"&&n.name===contractName);
+  if(!targetNode)return {status:"unresolved",missingDependencies:["target_contract_not_found"],attemptedResolvers:[],witnesses:[]};
+  const {scanned,concreteEntries,classifyUserType,sourceTypePath,receiverTypeKey,extendsType,methodsByType}=getFixtureCorpusIndex(sources);
+  const attempts:string[]=[],missing:string[]=[],witnesses:FixtureSourceWitness[]=[],bindings:VerifiedDependencyBinding[]=[];
+  const implementationChoices:Record<string,string>={};
+  const ambiguousImplementations:Array<{typeName:string;candidates:Array<{path:string;contract:string;sourceSha256:string}>}>=[];
+  const deployments:PreparedDeployment[]=[],initializers:PreparedInitializerOperation[]=[];
+  const substitutions:Record<string,string>={};
+  const visited=new Map<string,string>(),stack=new Set<string>();
+  let nextDeploymentId=1;
+  const targetConstructorParams=ctorOf(targetNode)?.parameters||[];
+  const targetBindings=initializerStateBindings(targetNode,target,sources)
+    .filter(binding=>{
+      if(binding.kind==="initializer")return true;
+      const parameter=targetConstructorParams.find((p:any)=>
+        String(p.name||"")===binding.parameter);
+      const raw=parameter?.typeName?.type==="ElementaryTypeName"?
+        String(parameter.typeName.name||""):"";
+      // Address-to-interface casts in the target constructor are dependency
+      // edges. Keep the existing dedicated ERC20 token fixture route intact;
+      // generic token deployment remains owned by that source-proven path.
+      return /^(?:address|address payable)$/.test(raw)&&
+        !/^(?:I?ERC20(?:Upgradeable|Detailed|Burnable|Mintable)?|ICERC20|ICrERC20|ICToken)$/i
+          .test(binding.typeName);
+    });
+  // Source-referenced constructor-injected dependencies must also contribute
+  // receiver ABI requirements to implementation disambiguation.
+  const constructorDemands=new Map<string,string[]>();
+  for(const p of ctorOf(targetNode)?.parameters||[]){
+    if(p.typeName?.type!=="UserDefinedTypeName"||!p.name)continue;
+    const name=String(p.name);
+    if(!/^[A-Za-z_]\w*$/.test(name))continue;
+    constructorDemands.set(receiverTypeKey(target,typeOf(p.typeName)),[...new Set([...target.content.matchAll(
+      new RegExp("\\b"+name+"\\s*\\.\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*\\(","g")
+    )].map(m=>m[1]))]);
+  }
   // The acquired inventory is the natural bound, further limited by the
   // isolated sequence schema's 16-deployment ceiling. Preserve that runtime
   // resource guard while allowing every graph the executor can represent.
@@ -1588,11 +1632,10 @@ export function resolveSourceFixtureDependencies(
       ...(methodsByType.get(receiverTypeKey(ownerSource,typ))||[])
     ])];
     const interfaceSourcePath=sourceTypePath(ownerSource,typ)||undefined;
-    const choices=scanned.filter(({node,source})=>isConcrete(node)&&
-      !isDeclaredAbstract(source,node)&&
-      (extendsType(node,typ)||(receiverMethods.length>0&&
+    const choices=concreteEntries.filter(({node,source})=>
+      extendsType(node,typ)||(receiverMethods.length>0&&
         verifyAcquiredReceiverMethods(typ,receiverMethods,source.path,node.name,
-          sources,interfaceSourcePath).ok)));
+          sources,interfaceSourcePath).ok));
     const qualified=receiverMethods.length?
       choices.filter(choice=>verifyAcquiredReceiverMethods(typ,receiverMethods,
         choice.source.path,choice.node.name,sources,interfaceSourcePath).ok):choices;
@@ -1976,7 +2019,7 @@ export function enumerateSourceFixtureDependenciesDetailed(
     complete:searchExhausted&&unresolvedSelections.length===0,
     searchExhausted,searchNodes:exploredNodes,pendingSelections:pending.length,
     unresolvedSelections,checkpoint};
-  if(cache.size>=8)cache.delete(cache.keys().next().value!);
+  if(cache.size>=64)cache.delete(cache.keys().next().value!);
   cache.set(cacheKey,structuredClone(enumeration));
   return enumeration;
 }

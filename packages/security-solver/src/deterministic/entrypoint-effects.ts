@@ -23,7 +23,8 @@ export function summarizeEntrypointEffects(
     list.add(edge.to);calls.set(edge.from,list);
   }
   const visited=new Set<string>();
-  const todo=[entrypoint];
+  const bareEntrypoint=entrypoint.includes("(")?entrypoint.slice(0,entrypoint.indexOf("(")):entrypoint;
+  const todo=bareEntrypoint!==entrypoint?[entrypoint,bareEntrypoint]:[entrypoint];
   while(todo.length){
     const symbol=todo.pop()!;
     if(visited.has(symbol))continue;

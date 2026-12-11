@@ -165,6 +165,7 @@ function selectPinnedSolc(
 function buildImportResolver(
   entryPath: string,
   allSources: readonly SourceEntry[],
+  resolvedSources?: Record<string, { content: string }>,
 ): (importPath: string) => { contents: string } | { error: string } {
   const normalizedByPath = new Map<string, string>();
   const allEntries: Array<{ norm: string; content: string }> = [];
@@ -175,23 +176,51 @@ function buildImportResolver(
   }
   const entryNorm = entryPath.replace(/\\/g, "/").replace(/^\.\//, "");
   const entryDir = pathPosix.dirname(entryNorm);
+  const entryPrefix = entryNorm.includes("/") ? entryNorm.split("/")[0] + "/" : "";
+
+  const record = (importPath: string, contents: string) => {
+    if (resolvedSources) resolvedSources[importPath] = { content: contents };
+    return { contents };
+  };
 
   return (importPath: string) => {
     const clean = importPath.replace(/\\/g, "/").replace(/^\.\//, "");
     if (normalizedByPath.has(clean)) {
-      return { contents: normalizedByPath.get(clean)! };
+      return record(importPath, normalizedByPath.get(clean)!);
     }
     const rel = pathPosix.normalize(pathPosix.join(entryDir, importPath)).replace(/^\.\//, "");
     if (normalizedByPath.has(rel)) {
-      return { contents: normalizedByPath.get(rel)! };
+      return record(importPath, normalizedByPath.get(rel)!);
+    }
+    if (entryPrefix) {
+      for (const candidate of [
+        entryPrefix + clean,
+        entryPrefix + "node_modules/" + clean,
+        entryPrefix + "contracts/" + clean,
+      ]) {
+        if (normalizedByPath.has(candidate)) {
+          return record(importPath, normalizedByPath.get(candidate)!);
+        }
+      }
     }
     // Match acquired sources by clean suffix (e.g. @openzeppelin/contracts/... or contracts/...)
     const suffixTarget = "/" + clean;
+    const sameRepoMatches = entryPrefix
+      ? allEntries.filter(
+          (e) => e.norm.startsWith(entryPrefix) && (e.norm === clean || e.norm.endsWith(suffixTarget)),
+        )
+      : [];
+    if (sameRepoMatches.length === 1) {
+      return record(importPath, sameRepoMatches[0].content);
+    }
     const suffixMatches = allEntries.filter(
       (e) => e.norm === clean || e.norm.endsWith(suffixTarget),
     );
     if (suffixMatches.length === 1) {
-      return { contents: suffixMatches[0].content };
+      return record(importPath, suffixMatches[0].content);
+    }
+    if (suffixMatches.length > 1 && suffixMatches.every((e) => e.content === suffixMatches[0].content)) {
+      return record(importPath, suffixMatches[0].content);
     }
     return { error: `Acquired source not found for import: ${importPath}` };
   };
@@ -208,7 +237,8 @@ export function inspectSoliditySourceWithValidationTools(input: {
   projectRoot?: string;
 }): SolidityValidationInspectionResult {
   const sha = createHash("sha256").update(input.sourceContent).digest("hex");
-  const cacheKey = `${input.filePath}:${sha}`;
+  const sourceCountKey = input.allSources ? input.allSources.length : 1;
+  const cacheKey = `${input.filePath}:${sha}:${sourceCountKey}`;
   const cached = inspectionCache.get(cacheKey);
   if (cached) return cached;
 
@@ -253,10 +283,11 @@ export function inspectSoliditySourceWithValidationTools(input: {
     },
   };
 
+  const resolvedSources: Record<string, { content: string }> = {};
   let output: any;
   try {
     const raw = selected.solc.compile(JSON.stringify(stdInput), {
-      import: buildImportResolver(normalizedEntry, allSources),
+      import: buildImportResolver(normalizedEntry, allSources, resolvedSources),
     });
     output = JSON.parse(raw);
   } catch (err) {
@@ -320,9 +351,13 @@ export function inspectSoliditySourceWithValidationTools(input: {
         if (!artifact?.storageLayout) continue;
         try {
           const fullName = `${normalizedEntry}:${decl.name}`;
+          const upgradeStdInput = {
+            ...stdInput,
+            sources: { ...stdInput.sources, ...resolvedSources },
+          };
           const uc = new UpgradeableContract(
             fullName,
-            stdInput,
+            upgradeStdInput,
             output,
             { kind: "transparent" },
             selected.version,

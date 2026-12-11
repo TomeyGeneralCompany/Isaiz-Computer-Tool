@@ -527,7 +527,7 @@ export async function postGeminiChat(
     response = await invokeModel(config.model, requestConfig);
   } catch (primaryErr) {
     const errInfo = isGeminiFallbackableError(primaryErr, config.apiKey);
-    if (errInfo.isHighDemand && config.fallbackModel && config.fallbackModel !== config.model && !signal.aborted) {
+    if ((errInfo.isHighDemand || errInfo.isTimeout) && config.fallbackModel && config.fallbackModel !== config.model && !signal.aborted) {
       // Primary model hit 503 high demand; pause briefly and retry once on the lighter fallback model.
       if (!isMockClient) {
         await sleepWithSignal(2000, signal);

@@ -23,21 +23,40 @@ const typeName=(node:any):string=>{
 const simple=(type:string)=>canonicalElementaryAbiType(type)!==null;
 const regexEscape=(v:string)=>v.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
 
+// Immutable-hash AST cache prevents re-parsing every acquired Solidity file on
+// each contract/method observation pass across multi-contract repositories.
+const accountingAstCache=new Map<string,any|null>();
+function parseAccountingAst(source:SourceSnapshot):any|null{
+  const key=source.sha256||source.path+":"+source.content.length;
+  if(accountingAstCache.has(key))return accountingAstCache.get(key)!;
+  let parsed:any|null=null;
+  try{parsed=parse(source.content,{loc:true,tolerant:true}) as any;}catch{}
+  if(accountingAstCache.size>=1024){
+    const oldest=accountingAstCache.keys().next().value;
+    if(oldest!==undefined)accountingAstCache.delete(oldest);
+  }
+  accountingAstCache.set(key,parsed);
+  return parsed;
+}
+
 export function extractAccountingObservations(
   snapshot:SourceSnapshot,contractName:string,declarations:readonly SolidityProbeDeclaration[],
   acquiredSources:readonly SourceSnapshot[]=[snapshot],
 ):AccountingObservation[]{
-  let ast:any;
-  try{ast=parse(snapshot.content,{loc:true,tolerant:true}) as any;}catch{return [];}
+  const ast=parseAccountingAst(snapshot);
+  if(!ast)return [];
   const contract=(ast.children||[]).find((node:any)=>node.type==="ContractDefinition"&&node.name===contractName);
   if(!contract)return [];
   const sourceByPath=new Map(acquiredSources.map(source=>[source.path,source]));
   sourceByPath.set(snapshot.path,snapshot);
-  const astByPath=new Map<string,any>([[snapshot.path,ast]]);
-  for(const source of sourceByPath.values()){
-    if(astByPath.has(source.path))continue;
-    try{astByPath.set(source.path,parse(source.content,{loc:true,tolerant:true}) as any);}catch{}
-  }
+  const astByPath=new Map<string,any|null>([[snapshot.path,ast]]);
+  const getAstForPath=(filePath:string):any|null=>{
+    if(astByPath.has(filePath))return astByPath.get(filePath)!;
+    const src=sourceByPath.get(filePath);
+    const parsed=src?parseAccountingAst(src):null;
+    astByPath.set(filePath,parsed);
+    return parsed;
+  };
   // Include only declarations reachable through an acquired inheritance edge.
   // Public/protected getters inherited by the target are valid observations,
   // but similarly named declarations in unrelated acquired files are not.
@@ -54,7 +73,7 @@ export function extractAccountingObservations(
     for(const directive of (owner.ast.children||[]).filter((item:any)=>
       item.type==='ImportDirective'&&typeof item.path==='string'&&item.path.startsWith('.'))){
       const importedPath=posix.normalize(posix.join(posix.dirname(owner.path),directive.path));
-      const importedAst=astByPath.get(importedPath);
+      const importedAst=getAstForPath(importedPath);
       if(!importedAst)continue;
       const unitAlias=String(directive.unitAlias||'');
       const qualifiedByUnit=!!unitAlias&&baseName.startsWith(unitAlias+'.');
@@ -105,7 +124,7 @@ export function extractAccountingObservations(
     const name=qualifiedName.split('.').pop()||'';
     const visit=ownerPath+':'+ownerContract?.name+':'+name;
     if(seen.has(visit))return null;seen.add(visit);
-    const ownerAst=astByPath.get(ownerPath);
+    const ownerAst=getAstForPath(ownerPath);
     if(!ownerAst)return null;
     const local=[...(ownerContract?.subNodes||[]),...(ownerAst.children||[])].filter((item:any)=>
       item.name===name&&typedKinds.includes(item.type));
@@ -115,7 +134,7 @@ export function extractAccountingObservations(
     for(const directive of (ownerAst.children||[]).filter((item:any)=>item.type==="ImportDirective")){
       if(typeof directive.path!=="string"||!directive.path.startsWith("."))continue;
       const importedPath=posix.normalize(posix.join(posix.dirname(ownerPath),directive.path));
-      const importedAst=astByPath.get(importedPath);
+      const importedAst=getAstForPath(importedPath);
       if(!importedAst)continue;
       const unitAlias=String(directive.unitAlias||"");
       const aliases=Array.isArray(directive.symbolAliases)&&directive.symbolAliases.length?
@@ -262,7 +281,7 @@ export function extractAccountingObservations(
           resolveType(structName,stateOwner.path,stateOwner.contract):null;
         const structOwner=selectedStructs.length===1?selectedStructs[0].owner:
           importedStruct?.node.type==="StructDefinition"?
-            {path:importedStruct.path,ast:astByPath.get(importedStruct.path),contract:importedStruct.node}:null;
+            {path:importedStruct.path,ast:getAstForPath(importedStruct.path),contract:importedStruct.node}:null;
         const structFields=selectedStructs.length===1?selectedStructs[0].members:
           importedStruct?.node.type==="StructDefinition"?(importedStruct.node.members||[]):[];
         if(resultSourceType===structName&&structOwner&&structFields.length&&indexParameter){

@@ -1,4 +1,19 @@
+import {createHash} from 'node:crypto';
 import {parse} from '@solidity-parser/parser';
+
+const probeAstCache=new Map<string,any|null>();
+function parseProbeAst(source:string):any|null {
+  const key=createHash('sha256').update(source).digest('hex');
+  if(probeAstCache.has(key))return probeAstCache.get(key)!;
+  let parsed:any|null=null;
+  try{parsed=parse(source,{range:true,loc:true});}catch{}
+  if(probeAstCache.size>=1024){
+    const oldest=probeAstCache.keys().next().value;
+    if(oldest!==undefined)probeAstCache.delete(oldest);
+  }
+  probeAstCache.set(key,parsed);
+  return parsed;
+}
 import {posix} from 'node:path';
 import type {SolidityProbeDeclaration} from './solidity-probe-inputs';
 import type {SoliditySequence} from './solidity-sequence';
@@ -32,8 +47,8 @@ export function sourceGroundedSolidityProbe(
   const contractName=requestedSelector.slice(0,separator);
   const mutation=requestedSelector.slice(separator+1);
   if(candidate.method!==mutation || !/^[A-Za-z_]\w*$/.test(candidate.role))return null;
-  let ast:any;
-  try {ast=parse(source,{range:true});}catch{return null;}
+  const ast:any=parseProbeAst(source);
+  if(!ast)return null;
   const contracts=(ast.children||[]).filter((node:any)=>
     node.type==='ContractDefinition' && node.name===contractName);
   if(contracts.length!==1)return null;
@@ -110,8 +125,8 @@ export function sourceGroundedSolidityProbe(
     for(const peer of context.peers.slice(0,200)) {
       if(peer.path===context.path || !peer.path.endsWith('.sol') ||
          peer.source.length>256000)continue;
-      let peerAst:any;
-      try {peerAst=parse(peer.source,{range:true});} catch {continue;}
+      const peerAst:any=parseProbeAst(peer.source);
+      if(!peerAst)continue;
       const imports=(peerAst.children||[]).filter((node:any)=>
         node.type==='ImportDirective' && typeof node.path==='string' &&
         posix.normalize(posix.join(posix.dirname(peer.path),node.path))===context.path);
@@ -178,8 +193,8 @@ export function sourceGroundedSolidityProbes(source:string,menu:SolidityProbeDec
   context?:{path:string;peers:Array<{path:string;source:string}>}):
   Array<{selector:string;probe:GroundedSolidityProbe}> {
   if(source.length>256000)return [];
-  let ast:any;
-  try{ast=parse(source,{range:true});}catch{return [];}
+  const ast:any=parseProbeAst(source);
+  if(!ast)return [];
   const results:Array<{selector:string;probe:GroundedSolidityProbe}>=[];
   for(const contract of (ast.children||[])) {
     if(contract.type!=='ContractDefinition'||!contract.name)continue;
@@ -230,8 +245,8 @@ export function traceProjectErc1155Callers(path:string,source:string):
   Array<{path:string;selector:string;calledMethod:string;line:number}> {
   if(!path.endsWith('.sol') || source.length>256000 ||
      !/\bsafe(?:Batch)?TransferFrom\s*\(/.test(source))return [];
-  let ast:any;
-  try {ast=parse(source,{range:true,loc:true});}catch{return [];}
+  const ast:any=parseProbeAst(source);
+  if(!ast)return [];
   const results:Array<{path:string;selector:string;calledMethod:string;line:number}>=[];
   for(const contract of (ast.children||[])) {
     if(contract.type!=='ContractDefinition' ||

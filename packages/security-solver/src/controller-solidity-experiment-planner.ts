@@ -158,19 +158,28 @@ const ZERO_BYTES32='0x'+'00'.repeat(32);
 // repair pass compete with the EVM runners for several gigabytes. Keep a small
 // byte-weighted LRU instead; unusually large files are parsed on demand and
 // left uncached so one source cannot evict the useful working set.
-const astCache=new Map<string,{ast:any;sourceBytes:number}>();
+const astCache=new Map<string,{ast:any;sourceBytes:number;parseError?:unknown}>();
 let astCacheSourceBytes=0;
-const AST_CACHE_MAX_ENTRIES=64;
-const AST_CACHE_MAX_SOURCE_BYTES=12*1024*1024;
-const AST_CACHE_MAX_ENTRY_BYTES=512*1024;
+const AST_CACHE_MAX_ENTRIES=1024;
+const AST_CACHE_MAX_SOURCE_BYTES=64*1024*1024;
+const AST_CACHE_MAX_ENTRY_BYTES=1024*1024;
 function parseAstCached(snapshot:SourceSnapshot):any {
   const cached=astCache.get(snapshot.sha256);
   if(cached){
     astCache.delete(snapshot.sha256);
     astCache.set(snapshot.sha256,cached);
+    if(cached.parseError!==undefined)throw cached.parseError;
     return cached.ast;
   }
-  const parsed=parse(snapshot.content,{range:true,loc:true});
+  let parsed:any;
+  try{
+    parsed=parse(snapshot.content,{range:true,loc:true});
+  }catch(parseError){
+    if(astCache.size<AST_CACHE_MAX_ENTRIES){
+      astCache.set(snapshot.sha256,{ast:null,sourceBytes:0,parseError});
+    }
+    throw parseError;
+  }
   const sourceBytes=Buffer.byteLength(snapshot.content,"utf8");
   if(sourceBytes>AST_CACHE_MAX_ENTRY_BYTES||sourceBytes>AST_CACHE_MAX_SOURCE_BYTES)
     return parsed;
@@ -5640,23 +5649,24 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
   if(direct)choices.push(direct);
   const inherited=inheritedOwnerExperiment(target,contract,method,input.declarations,indexed);
   if(inherited)choices.push(inherited);
-  if(!choices.length) {
+  const requestedCategories=new Set((input.hypotheses||[]).map(h=>h.category));
+  if(!choices.length || requestedCategories.has('access_control')) {
     const broadened=broadenedAuthorizationExperiment(target,contract,method,indexed,input.declarations);
     if(broadened)choices.push(broadened);
   }
-  if(!choices.length) {
+  if(!choices.length || requestedCategories.has('reinitialization')) {
     const initExp=initializeGuardExperiment(target,contract,method,indexed,input.declarations);
     if(initExp)choices.push(initExp);
   }
-  if(!choices.length) {
+  if(!choices.length || requestedCategories.has('access_control') || requestedCategories.has('privileged_primitive')) {
     const authExp=authorityTransferExperiment(target,contract,method,indexed,input.declarations);
     if(authExp)choices.push(authExp);
   }
-  if(!choices.length) {
+  if(!choices.length || requestedCategories.has('privileged_primitive')) {
     const privExp=privilegedPrimitiveGuardExperiment(target,contract,method,indexed,input.declarations,input.staticLeads);
     if(privExp)choices.push(privExp);
   }
-  if(!choices.length) {
+  if(!choices.length || requestedCategories.has('reinitialization')) {
     const reinitExp=reinitOrConstructorTakeoverExperiment(target,contract,method,indexed,input.declarations);
     if(reinitExp)choices.push(reinitExp);
   }
@@ -5665,7 +5675,7 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
   if(replay)choices.push(replay);
   for(const clone of sourceFactoryDeterminismExperiments(target,contract,method,
     indexed,input.declarations))choices.push(clone);
-  if(!choices.length) {
+  if(!choices.length || requestedCategories.has('value_extraction') || requestedCategories.has('minting')) {
     const drainOrMintExp=unprotectedFundDrainOrMintExperiment(target,contract,method,indexed,input.declarations);
     if(drainOrMintExp)choices.push(drainOrMintExp);
   }
@@ -5804,12 +5814,12 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
     const compatibleFamily=(category:SecurityHypothesis['category'],property:string)=>{
       const p=property.toLowerCase();
       switch(category){
-        case 'privileged_primitive':return /privileged primitive|owner authority|role/i.test(p);
-        case 'minting':return /\bmint(?:ing)?\b|vesting|reward/i.test(p);
-        case 'value_extraction':return /extract|drain|unauthorized (?:eth|erc20)|fund outflow/i.test(p);
-        case 'reinitialization':return /re.initial|initializ|constructor takeover/i.test(p);
-        case 'access_control':return /authoriz|owner.gated|guard|role|ownership|operator rotation/i.test(p);
-        case 'accounting_invariant':return /financial|accounting|conservation|reward|share|supply/i.test(p);
+        case 'privileged_primitive':return /privileged primitive|owner authority|role|owner.gated|authoriz/i.test(p);
+        case 'minting':return /\bmint(?:ing)?\b|\bburn(?:ing)?\b|\bvest(?:ing)?\b|reward|supply|erc20|erc721|owner.gated|authoriz/i.test(p);
+        case 'value_extraction':return /extract|drain|unauthorized (?:eth|erc20)|fund outflow|funding conservation|mapping balance|mapping conservation|owner.gated|authoriz|pausable|role/i.test(p);
+        case 'reinitialization':return /re.initial|initializ|constructor takeover|owner.gated|authoriz/i.test(p);
+        case 'access_control':return /authoriz|owner.gated|guard|role|ownership|operator rotation|pausable|state transition|mapping update|state assignment|bounded scalar/i.test(p);
+        case 'accounting_invariant':return /financial|accounting|conservation|reward|share|supply|mapping balance|bounded scalar|proportional scalar/i.test(p);
         default:return false;
       }
     };
@@ -5817,15 +5827,17 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
       kind==='conservation'?property==='conservation':
       kind==='supply-accounting'?property==='supply-accounting':
       kind==='share-accounting'?property==='share-accounting':false;
+    const informationalRelationalFailures:string[]=[];
     for(const h of direct){
       const hWitnesses=h.witnesses.flatMap(w=>{
         const range=lineWitness(w.file,w.line);return range?[range]:[];
       });
       if(!hWitnesses.length){hypothesisFailures.push(h.id+':hypothesis_source_witness_unavailable');continue;}
       if(h.relational){
+        if(input.skipFinancialInvariants)continue;
         const rel=h.relational;
         if(!['conservation','supply-accounting','share-accounting'].includes(rel.propertyKind)){
-          hypothesisFailures.push(h.id+':no_typed_builder_for_'+rel.propertyKind);continue;
+          informationalRelationalFailures.push(h.id+':no_typed_builder_for_'+rel.propertyKind);continue;
         }
         const targetFns=(contract.subNodes||[]).filter((fn:any)=>fn.type==='FunctionDefinition'&&
           fn.name===method&&fn.body&&['public','external'].includes(fn.visibility));
@@ -5902,11 +5914,14 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
       }
       const matching=choices.filter(c=>compatibleFamily(h.category,c.property)&&
         c.witnesses.some(w=>w.path===input.targetPath&&w.sourceSha256===target.sha256&&
-          hWitnesses.some(hw=>hw.path===w.path&&hw.start>=w.start&&hw.end<=w.end)));
+          hWitnesses.some(hw=>hw.path===w.path&&hw.start<w.end&&hw.end>w.start)));
       if(!matching.length){hypothesisFailures.push(h.id+':no_compatible_source_property_for_'+h.category);continue;}
       for(const candidate of matching)bound.push({...candidate,hypothesisId:h.id,
         hypothesis:h.statement+' Falsifier: '+h.falsification,
         witnesses:[...candidate.witnesses,...hWitnesses]});
+    }
+    if(!bound.length && informationalRelationalFailures.length){
+      hypothesisFailures.push(...informationalRelationalFailures);
     }
     choices.splice(0,choices.length,...bound);
     if(!direct.length)hypothesisFailures.push('no_matching_hypothesis_for_'+input.targetSelector);

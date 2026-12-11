@@ -898,6 +898,43 @@ export function generateHypotheses(graph: ProgramFactsGraph): SecurityHypothesis
  * Produces a source-grounded assess_lead or defer_lead decision backed strictly
  * by ProgramFactsGraph + generated hypotheses (zero LLM calls).
  */
+const generatedHypothesesByGraph = new WeakMap<
+  ProgramFactsGraph,
+  { symbols: number; facts: number; edges: number; hypotheses: SecurityHypothesis[] }
+>();
+
+function getCachedHypotheses(graph: ProgramFactsGraph): SecurityHypothesis[] {
+  const cached = generatedHypothesesByGraph.get(graph);
+  if (
+    cached &&
+    cached.symbols === graph.symbols.length &&
+    cached.facts === graph.facts.length &&
+    cached.edges === graph.edges.length
+  ) {
+    return cached.hypotheses;
+  }
+  const hypotheses = generateHypotheses(graph);
+  generatedHypothesesByGraph.set(graph, {
+    symbols: graph.symbols.length,
+    facts: graph.facts.length,
+    edges: graph.edges.length,
+    hypotheses,
+  });
+  return hypotheses;
+}
+
+function stripSelectorSignature(selector: string): string {
+  const idx = selector.indexOf("(");
+  return idx > 0 ? selector.slice(0, idx) : selector;
+}
+
+function selectorsMatch(a: string, b: string): boolean {
+  if (a === b || a.endsWith("." + b) || b.endsWith("." + a)) return true;
+  const bareA = stripSelectorSignature(a);
+  const bareB = stripSelectorSignature(b);
+  return bareA === bareB || bareA.endsWith("." + bareB) || bareB.endsWith("." + bareA);
+}
+
 export function evaluateAnalysisLead(
   graph: ProgramFactsGraph,
   lead: LeadAnalysisInput,
@@ -908,11 +945,7 @@ export function evaluateAnalysisLead(
   // operates on the entrypoint itself; only investigative effect evidence grows.
   const reachableFacts=effects.facts;
   const symbolFacts = fileFacts.filter(
-    (f) =>
-      !f.symbol ||
-      f.symbol === lead.selector ||
-      f.symbol.endsWith("." + lead.selector) ||
-      lead.selector.endsWith("." + f.symbol),
+    (f) => !f.symbol || selectorsMatch(f.symbol, lead.selector),
   );
 
   // 1. Z3 SMT UNSAT refutation takes precedence: if a guard on this lead is proved
@@ -931,13 +964,9 @@ export function evaluateAnalysisLead(
     };
   }
 
-  const allHypotheses = generateHypotheses(graph);
+  const allHypotheses = getCachedHypotheses(graph);
   const directMatches = allHypotheses.filter(
-    (h) =>
-      h.file === lead.path &&
-      (h.selector === lead.selector ||
-        h.selector.endsWith("." + lead.selector) ||
-        lead.selector.endsWith("." + h.selector)),
+    (h) => h.file === lead.path && selectorsMatch(h.selector, lead.selector),
   );
 
   // 2. Specialized analyzer findings (Joern taint_flow, Mythril symbolic_finding,

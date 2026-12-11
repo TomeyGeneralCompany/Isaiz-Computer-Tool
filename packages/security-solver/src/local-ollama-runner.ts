@@ -235,8 +235,9 @@ export function controllerGroundedSolidityOptions(
       skipFinancialInvariants:options?.skipFinancialInvariants,staticLeads,
       hypotheses,
     });
-    if(!candidate.ok)continue;
-    const constructed=candidate.experiments.find(exp=>exp.hypothesisId&&
+    const candidateExperiments=candidate.ok?candidate.experiments:(candidate.partialExperiments||[]);
+    if(!candidateExperiments.length)continue;
+    const constructed=candidateExperiments.find(exp=>exp.hypothesisId&&
       hypotheses.some(hypothesis=>hypothesis.id===exp.hypothesisId));
     if(!constructed||constructed.selector!==entry.selector)continue;
     eligible.set(entry.selector,{selector:entry.selector,probe:{
@@ -269,6 +270,7 @@ export async function runLocalAudit(
   let geminiAugmentCalls=0;
   let geminiConsecutiveFailures=0;
   let geminiCooldownUntil=0;
+  let geminiPreferredFallbackUntil=0;
   let geminiEscalationReason="";
   let geminiPermanentlyDisabled=false;
   let successfulReads = 0;
@@ -340,6 +342,8 @@ export async function runLocalAudit(
   const deterministicEscalationCache:EscalationCache=new Map();
   let deterministicProgramGraph:ProgramFactsGraph|null=null;
   let deterministicSourceSnapshots:SourceSnapshot[]=[];
+  let deterministicSourceWithDeps:SourceSnapshot[]=[];
+  let analyzeStageStartedAt=0;
   const hypothesisCache=new Map<string,SecurityHypothesis[]>();
   let generatedHypothesesCache:SecurityHypothesis[]|null=null;
   const hypothesesForLead=(path:string,selector:string,sourceEvidence=`${path}:${selector}`)=>{
@@ -570,7 +574,8 @@ export async function runLocalAudit(
         {cwd:process.cwd(),encoding:"utf8",timeout:5000}).trim();}
       catch{implementationRevision="unversioned";}
     }
-    const strategyBase="source-fixture-property-engine-v3:"+implementationRevision+":"+phase;
+    const strategyBase="source-fixture-property-engine-v4:"+implementationRevision;
+    const repairSources=deterministicSourceWithDeps.length?deterministicSourceWithDeps:deterministicSourceSnapshots;
     const relationalUnresolvedBySelector=new Map<string,Set<string>>();
     if(deterministicProgramGraph){
       for(const rel of generateRelationalHypotheses(deterministicProgramGraph)){
@@ -595,7 +600,8 @@ export async function runLocalAudit(
       // suppressed; controller responses cannot manufacture the fingerprint.
       const strategy=strategyBase+":"+repairAttemptIdentity(record);
       if(deterministicProgramGraph){
-        const freshRel=relationalUnresolvedBySelector.get(lead.selector)||new Set<string>();
+        const bareSel=lead.selector.includes("(")?lead.selector.slice(0,lead.selector.indexOf("(")):lead.selector;
+        const freshRel=relationalUnresolvedBySelector.get(lead.selector)||relationalUnresolvedBySelector.get(bareSel)||new Set<string>();
         if(analysisProgressStore.reconcileRelationalPrerequisites(lead.id,freshRel)&&
           analysisProgressStore.records.get(lead.id)?.lifecycle==="experiment_completed"){
           continue;
@@ -621,7 +627,7 @@ export async function runLocalAudit(
         hypothesesForLead(lead.path,lead.selector,lead.sourceEvidence);
       const constructFixtureSlice=(checkpoint?:FixtureSearchCheckpoint)=>constructSolidityExperiments({
           repositoryCommit:lead.sourceCommit,targetPath:lead.path,
-          targetSelector:lead.selector,sources:deterministicSourceSnapshots,
+          targetSelector:lead.selector,sources:repairSources,
           declarations,staticLeads:limits.staticLeads||[],
           hypotheses:leadHypotheses,
           fixtureSearchCheckpoint:checkpoint,fixtureSearchNodeBudget:512,
@@ -640,8 +646,10 @@ export async function runLocalAudit(
       }
       const resumedFixtureExperiments:PreparedSecurityExperiment[]=[];
       let priorFixtureCheckpoint=record.fixtureSearchCheckpoint?.checksum;
+      const maxResumeSlicesPerPass=4;
+      let resumeSlices=0;
       while(!constructed.ok&&constructed.code==="FIXTURE_ENUMERATION_INCOMPLETE"&&
-        constructed.fixtureSearchCheckpoint){
+        constructed.fixtureSearchCheckpoint&&resumeSlices<maxResumeSlicesPerPass){
         if(constructed.partialExperiments?.length)
           resumedFixtureExperiments.push(...constructed.partialExperiments);
         const checkpoint=constructed.fixtureSearchCheckpoint;
@@ -654,6 +662,7 @@ export async function runLocalAudit(
         analysisProgressStore.setFixtureSearchCheckpoint(lead.id,checkpoint);
         await analysisProgressStore.save();
         priorFixtureCheckpoint=checkpoint.checksum;
+        resumeSlices++;
         constructed=constructFixtureSlice(checkpoint);
       }
       if(resumedFixtureExperiments.length){
@@ -749,7 +758,7 @@ export async function runLocalAudit(
                 inputs:target.inputs});
             const candidate=constructSolidityExperiments({
               repositoryCommit:lead.sourceCommit,targetPath:target.path,
-              targetSelector:target.selector,sources:deterministicSourceSnapshots,
+              targetSelector:target.selector,sources:repairSources,
               declarations:implMenu,staticLeads:limits.staticLeads||[],
               hypotheses:hypothesesForConcreteTarget(target),
             });
@@ -791,7 +800,7 @@ export async function runLocalAudit(
             }
             const candidate=constructSolidityExperiments({
               repositoryCommit:lead.sourceCommit,targetPath:caller.path,
-              targetSelector:caller.selector,sources:deterministicSourceSnapshots,
+              targetSelector:caller.selector,sources:repairSources,
               declarations:menu,staticLeads:limits.staticLeads||[],
               hypotheses:hypothesesForLead(caller.path,caller.selector,
                 `${caller.path}:${caller.selector}`),
@@ -1068,7 +1077,9 @@ export async function runLocalAudit(
     }
     await renew(currentLoopTurn + 1);
     const aiReserveMs=Math.min(120_000,Math.max(5_000,Math.floor(timeoutMs*0.15)));
-    const aiTimeBudgetOk=allowance.unbounded || Date.now() < allowance.deadline - aiReserveMs;
+    const analyzeMaxWallMs=Number(process.env.LOCAL_ANALYZE_MAX_WALL_MS||"0");
+    const analyzeWallBudgetOk=!(analyzeMaxWallMs>0 && analyzeStageStartedAt>0 && Date.now()-analyzeStageStartedAt>=analyzeMaxWallMs);
+    const aiTimeBudgetOk=(allowance.unbounded || Date.now() < allowance.deadline - aiReserveMs) && analyzeWallBudgetOk;
     const aiTurnBudgetOk=allowance.unbounded || currentLoopTurn + 8 < allowance.turns;
     if(adapter!=="deterministic" && status==="complete" && analysisProgressStore.remaining>0 &&
        analyzeBatchesRunThisSession<maxAnalyzeBatches && aiTimeBudgetOk && aiTurnBudgetOk){
@@ -1876,11 +1887,46 @@ export async function runLocalAudit(
         // bounded batch while keeping remaining candidates queued for later passes.
         // Build the host-enriched ProgramFactsGraph ONCE per investigation and reuse
         // it across both candidate prioritization and every deterministic ANALYZE turn.
+        analyzeStageStartedAt=Date.now();
         deterministicSourceSnapshots=[...accessibleSoliditySources.entries()].map(([p,content])=>({
           path:p,
           sha256:createHash('sha256').update(content).digest('hex'),
           content,
         }));
+        {
+          const seenWithDeps=new Map<string,SourceSnapshot>();
+          const byRepoPrefix=new Map<string,SourceSnapshot[]>();
+          for(const snap of deterministicSourceSnapshots){
+            seenWithDeps.set(snap.path,snap);
+            const prefix=snap.path.includes("/")?snap.path.split("/")[0]+"/":"";
+            if(prefix){
+              const list=byRepoPrefix.get(prefix)||[];
+              list.push(snap);
+              byRepoPrefix.set(prefix,list);
+            }
+          }
+          for(const [repoPrefix,repoSnaps] of byRepoPrefix.entries()){
+            const repoSourceKey=repoSnaps.map(s=>s.path+":"+s.sha256).sort().join("|");
+            const cached=dependencySnapshotsCache.get(repoPrefix);
+            if(!cached || cached.sourceKey!==repoSourceKey){
+              try{
+                const targetRoot=resolve(root,repoPrefix.slice(0,-1));
+                const realTargetRoot=await realpath(targetRoot);
+                if(realTargetRoot!==root && realTargetRoot.startsWith(root+sep)){
+                  const deps=await lockedSolidityDependencySnapshots(realTargetRoot,
+                    new Map(repoSnaps.map(s=>[s.path,s.content])));
+                  dependencySnapshotsCache.set(repoPrefix,{sourceKey:repoSourceKey,snapshots:deps});
+                }
+              }catch{/* Missing lockfile or offline dependency materialization stays non-fatal. */}
+            }
+          }
+          for(const cached of dependencySnapshotsCache.values()){
+            for(const dep of cached.snapshots){
+              if(!seenWithDeps.has(dep.path))seenWithDeps.set(dep.path,dep);
+            }
+          }
+          deterministicSourceWithDeps=[...seenWithDeps.values()];
+        }
         if(!deterministicProgramGraph && deterministicSourceSnapshots.length>0){
           deterministicProgramGraph=buildProgramFactsGraph(
             {sources:deterministicSourceSnapshots,staticLeads:limits.staticLeads||[]},
@@ -1942,7 +1988,7 @@ export async function runLocalAudit(
             sourceContent:content,
             selectors:unqueuedSelectors,
             menu,
-            allSources:deterministicSourceSnapshots,
+            allSources:deterministicSourceWithDeps.length?deterministicSourceWithDeps:deterministicSourceSnapshots,
           });
           validationStats.available=validationStats.available||resolved.available;
           validationStats.filesChecked++;
@@ -2016,7 +2062,7 @@ export async function runLocalAudit(
             const built=constructSolidityExperiments({
               repositoryCommit:lead.sourceCommit,
               targetPath:lead.path,targetSelector:lead.selector,
-              sources:deterministicSourceSnapshots,declarations:menu,
+              sources:deterministicSourceWithDeps.length?deterministicSourceWithDeps:deterministicSourceSnapshots,declarations:menu,
               skipLegacy:true,
               hypotheses:hypothesesForLead(lead.path,lead.selector,lead.sourceEvidence),
             });
@@ -3224,15 +3270,20 @@ export async function runLocalAudit(
               ...(limits.numThreads === undefined ? {} : {num_thread:settings.numThreads}), ...profile.options } };
           const tryGeminiAugment=async (reason:string,signal:AbortSignal,progressHandler:(progress:any)=>void)=>{
             const callNumber=geminiAugmentCalls+1;
+            const useStickyFallback=Boolean(geminiConfig.fallbackModel && geminiConfig.fallbackModel!==geminiConfig.model && Date.now()<geminiPreferredFallbackUntil);
+            const activeGeminiConfig=useStickyFallback?{...geminiConfig,model:geminiConfig.fallbackModel!}:geminiConfig;
             await appendFile(logFile,"[GEMINI_AUGMENT_CALL] "+JSON.stringify({
-              turn:turn+1,stage:inferredStage,model:geminiConfig.model,
+              turn:turn+1,stage:inferredStage,model:activeGeminiConfig.model,
               mode:adapter==="gemini"?"adapter":geminiConfig.mode,
               reason,callNumber,maxCalls:geminiConfig.maxCallsPerRun})+"\n");
             try {
-              const res=await postGeminiChat(request,signal,{config:geminiConfig,onProgress:progressHandler});
+              const res=await postGeminiChat(request,signal,{config:activeGeminiConfig,onProgress:progressHandler});
               geminiAugmentCalls++;
               geminiConsecutiveFailures=0;
               geminiEscalationReason="";
+              if(res.model && res.model!==geminiConfig.model){
+                geminiPreferredFallbackUntil=Date.now()+5*60*1000;
+              }
               return res;
             } catch(error) {
               if(controller.signal.aborted)throw error;
@@ -3242,14 +3293,18 @@ export async function runLocalAudit(
               if(info.isPermanentAuthError){
                 geminiPermanentlyDisabled=true;
                 await appendFile(logFile,"[GEMINI_AUGMENT_DISABLED] "+JSON.stringify({
-                  turn:turn+1,stage:inferredStage,model:geminiConfig.model,reason:info.reason})+"\n");
+                  turn:turn+1,stage:inferredStage,model:activeGeminiConfig.model,reason:info.reason})+"\n");
                 return null;
               }
               geminiConsecutiveFailures++;
-              const cooldownMs=computeGeminiCooldownMs(info,geminiConsecutiveFailures);
+              if((info.isRateLimit || info.isHighDemand) && !useStickyFallback && geminiConfig.fallbackModel && geminiConfig.fallbackModel!==geminiConfig.model){
+                geminiPreferredFallbackUntil=Date.now()+10*60*1000;
+              }
+              const baseCooldownMs=computeGeminiCooldownMs(info,geminiConsecutiveFailures);
+              const cooldownMs=geminiConsecutiveFailures>=6?Math.max(baseCooldownMs,10*60*1000):baseCooldownMs;
               geminiCooldownUntil=Date.now()+cooldownMs;
               await appendFile(logFile,"[GEMINI_AUGMENT_FALLBACK] "+JSON.stringify({
-                turn:turn+1,stage:inferredStage,model:geminiConfig.model,
+                turn:turn+1,stage:inferredStage,model:activeGeminiConfig.model,
                 isRateLimit:info.isRateLimit,isHighDemand:info.isHighDemand,
                 consecutiveFailures:geminiConsecutiveFailures,cooldownMs,reason:info.reason})+"\n");
               return null;

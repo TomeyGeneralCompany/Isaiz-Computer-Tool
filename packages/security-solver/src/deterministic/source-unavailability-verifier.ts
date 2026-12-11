@@ -22,7 +22,31 @@ type Proposal={lead:SourceLead;sourceWitnesses:string[];acquiredInventoryDigest:
 
 const digest=(value:unknown)=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const sha=(value:string)=>createHash("sha256").update(value).digest("hex");
-const ast=(value:string):any=>parse(value,{range:true,loc:true});
+const unavailabilityAstCache=new Map<string,{ok:true;ast:any}|{ok:false;err:unknown}>();
+const ast=(value:string):any=>{
+  const key=sha(value);
+  const cached=unavailabilityAstCache.get(key);
+  if(cached){
+    if(cached.ok)return cached.ast;
+    throw cached.err;
+  }
+  try{
+    const parsed=parse(value,{range:true,loc:true});
+    if(unavailabilityAstCache.size>=1024){
+      const oldest=unavailabilityAstCache.keys().next().value;
+      if(oldest!==undefined)unavailabilityAstCache.delete(oldest);
+    }
+    unavailabilityAstCache.set(key,{ok:true,ast:parsed});
+    return parsed;
+  }catch(err){
+    if(unavailabilityAstCache.size>=1024){
+      const oldest=unavailabilityAstCache.keys().next().value;
+      if(oldest!==undefined)unavailabilityAstCache.delete(oldest);
+    }
+    unavailabilityAstCache.set(key,{ok:false,err});
+    throw err;
+  }
+};
 const descendants=(root:any):any[]=>{
   const out:any[]=[];
   const visit=(value:any,depth:number):void=>{
