@@ -458,6 +458,8 @@ export async function runLocalAudit(
     leadDossierCache.set(packet.id,dossier);
     return dossier;
   };
+  const MAX_ANALYZE_TURNS_PER_LEAD=6;
+  const analyzeLeadTurns=new Map<string,number>();
   const nextAnalysisPacket=()=>stageLock?.analysisLeads.find(x=>x.state.kind==='pending');
   const recordAnalyzeRejection=async(leadId:string|undefined,error:string):Promise<boolean>=>{
     const targetLead=leadId&&stageLock?.analysisLeads.find(x=>x.id===leadId&&x.state.kind==='pending')
@@ -625,11 +627,11 @@ export async function runLocalAudit(
       }
       const leadHypotheses=analysisResults.get(lead.id)?.decision.matchedHypotheses||
         hypothesesForLead(lead.path,lead.selector,lead.sourceEvidence);
-      const constructFixtureSlice=(checkpoint?:FixtureSearchCheckpoint)=>constructSolidityExperiments({
+      const constructFixtureSlice=(checkpoint?:FixtureSearchCheckpoint,useHypotheses=leadHypotheses.length>0)=>constructSolidityExperiments({
           repositoryCommit:lead.sourceCommit,targetPath:lead.path,
           targetSelector:lead.selector,sources:repairSources,
           declarations,staticLeads:limits.staticLeads||[],
-          hypotheses:leadHypotheses,
+          ...(useHypotheses?{hypotheses:leadHypotheses}:{}),
           fixtureSearchCheckpoint:checkpoint,fixtureSearchNodeBudget:512,
         });
       let constructed:ConstructionResult;
@@ -643,6 +645,9 @@ export async function runLocalAudit(
         analysisProgressStore.setFixtureSearchCheckpoint(lead.id,undefined);
         await analysisProgressStore.save();
         constructed=constructFixtureSlice();
+      }
+      if(leadHypotheses.length>0&&!constructed.ok&&constructed.code==="HYPOTHESIS_CONSTRUCTION_UNSUPPORTED"){
+        constructed=constructFixtureSlice(record.fixtureSearchCheckpoint,false);
       }
       const resumedFixtureExperiments:PreparedSecurityExperiment[]=[];
       let priorFixtureCheckpoint=record.fixtureSearchCheckpoint?.checksum;
@@ -841,8 +846,7 @@ export async function runLocalAudit(
         const plan={action:"plan_probe" as const,path:exp.path,query:exp.selector,
           answer:"solidity_sequence",hypothesis:exp.hypothesis,sequence:exp.sequence};
         const preexisting=stagedPlans.find(x=>x.plan.path===plan.path &&
-          x.plan.query===plan.query && x.plan.hypothesis===plan.hypothesis &&
-          JSON.stringify(x.plan.sequence)===JSON.stringify(plan.sequence));
+          x.plan.query===plan.query && x.plan.answer===plan.answer);
         const witnesses=[lead.sourceEvidence,
           ...exp.witnesses.map(w=>[w.path,w.sourceSha256,w.start,w.end,w.symbol].join(":"))];
         const id=preexisting?.id||JSON.stringify([exp.path,exp.selector,plan.answer,"repair",exp.id]);
@@ -2776,6 +2780,25 @@ export async function runLocalAudit(
           activeInstructionChars:activeAnalyzeInstruction.content.length,
           requestChars,messageBudget,context:settings.numCtx,
           pending:stageLock?.analysisProgress.pendingIds.length})+'\n');
+        if(activeAnalysisLead && activeAnalysisPacket && stageLock){
+          const turnsOnLead=(analyzeLeadTurns.get(activeAnalysisLead.id)||0)+1;
+          analyzeLeadTurns.set(activeAnalysisLead.id,turnsOnLead);
+          if(turnsOnLead>MAX_ANALYZE_TURNS_PER_LEAD){
+            stageLock.recordLeadAssessment(activeAnalysisPacket.id,{kind:'assessed',
+              sourceEvidence:[activeAnalysisPacket.sourceEvidence],
+              hypothesis:'No supported executable property',
+              disposition:'defer',
+              reason:`Controller deferred lead after ${turnsOnLead-1} turns without finalizing assessment`},'controller');
+            lastAnalyzeFeedback=null;
+            await appendFile(logFile,'[ANALYSIS_LEAD_TURN_EXHAUSTED] '+JSON.stringify({
+              leadId:activeAnalysisPacket.id,path:activeAnalysisPacket.path,selector:activeAnalysisPacket.selector,
+              turns:turnsOnLead-1,remainingPending:stageLock.analysisProgress.pendingIds.length})+'\n');
+            if(stageLock.analysisProgress.pendingIds.length===0){
+              await closeAnalysis('complete');
+            }
+            continue;
+          }
+        }
       }
       // The graph has already specified the exact next read/verification.
       // Execute it rather than spending a Qwen turn asking for known arguments.

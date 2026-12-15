@@ -411,6 +411,7 @@ contract LotusClosedLoopFoundryTest {
  */
 export function runPreparedFinancialFoundryProperty(
   snapshot:SourceSnapshot,experiment:PreparedSecurityExperiment,
+  allSources?:readonly SourceSnapshot[],
 ):{step:EscalationStepRecord;facts:ProgramFact[]} {
   const unsupported=(reason:string):{step:EscalationStepRecord;facts:ProgramFact[]}=>({
     step:{adapter:"foundry",attempted:false,reason,status:"skipped",
@@ -464,7 +465,7 @@ export function runPreparedFinancialFoundryProperty(
     actions.map(a=>"  "+a).join("\n")+"\n}\n}\n";
   const started=Date.now();
   const result=runFoundrySolidityTest({file:snapshot.path,contractSource:snapshot.content,
-    contractFileName:basename,testContractSource:source,fuzzRuns:32,timeoutMs:45000});
+    contractFileName:basename,allSources,testContractSource:source,fuzzRuns:32,timeoutMs:45000});
   return {step:{adapter:"foundry",attempted:result.status!=="unavailable",
     reason:"source_proven_financial_property",
     status:result.status==="completed"?"executed":result.status==="unavailable"?"unavailable":"error",
@@ -948,6 +949,7 @@ export function runClosedLoopLeadAnalysis(input: ClosedLoopLeadInput): ClosedLoo
           file: input.lead.path,
           contractSource: targetSource.content,
           contractFileName: synthesized.contractFileName,
+          allSources: input.sources,
           testContractSource: synthesized.testContractSource,
           fuzzRuns: 32,
           timeoutMs: 45_000,

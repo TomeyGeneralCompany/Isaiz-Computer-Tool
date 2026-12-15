@@ -9,13 +9,14 @@ import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { ProgramFact } from "../program-facts";
 
 export interface FoundryProbeRequest {
   file: string;
   contractSource: string;
   contractFileName?: string;
+  allSources?: ReadonlyArray<{ path: string; content: string }>;
   testContractSource: string;
   fuzzRuns?: number;
   solcVersion?: string;
@@ -156,18 +157,54 @@ export function runFoundrySolidityTest(req: FoundryProbeRequest): FoundryProbeRe
     mkdirSync(testDir, { recursive: true });
 
     const solName = basename(req.contractFileName || req.file || "Target.sol").replace(/[^A-Za-z0-9_.-]/g, "_");
+    const normEntry = (req.file || solName).replace(/\\/g, "/").replace(/^\.\//, "");
     const fuzzRuns = Math.max(16, Math.min(req.fuzzRuns ?? 64, 512));
     const solcLine = req.solcVersion ? `solc_version = "${req.solcVersion}"\n` : "";
     const offline = req.offline ?? process.env.LOTUS_FOUNDRY_OFFLINE === "1";
 
+    const remappings = new Set<string>();
+    let targetImportPath = solName;
+    let testSource = req.testContractSource;
+
+    if (req.allSources && req.allSources.length > 0) {
+      for (const s of req.allSources) {
+        const clean = s.path.replace(/\\/g, "/").replace(/^\.\//, "");
+        if (!clean || clean.startsWith("..") || !clean.endsWith(".sol")) continue;
+        const dest = join(srcDir, clean);
+        mkdirSync(dirname(dest), { recursive: true });
+        writeFileSync(dest, s.content, "utf8");
+        const nmIdx = clean.indexOf("node_modules/");
+        if (nmIdx >= 0) {
+          const afterNm = clean.slice(nmIdx + "node_modules/".length);
+          const parts = afterNm.split("/");
+          if (parts[0]?.startsWith("@") && parts.length >= 2) {
+            const pkg = `${parts[0]}/${parts[1]}`;
+            remappings.add(`${pkg}/=src/${clean.slice(0, nmIdx + "node_modules/".length)}${pkg}/`);
+          } else if (parts[0]) {
+            remappings.add(`${parts[0]}/=src/${clean.slice(0, nmIdx + "node_modules/".length)}${parts[0]}/`);
+          }
+        }
+      }
+      const entryDest = join(srcDir, normEntry);
+      mkdirSync(dirname(entryDest), { recursive: true });
+      writeFileSync(entryDest, req.contractSource, "utf8");
+      targetImportPath = normEntry;
+      testSource = testSource.replace(`import "../src/${solName}";`, `import "../src/${targetImportPath}";`);
+    } else {
+      writeFileSync(join(srcDir, solName), req.contractSource, "utf8");
+    }
+
+    const remapLine = remappings.size
+      ? `remappings = [${[...remappings].map((r) => JSON.stringify(r)).join(", ")}]\n`
+      : "";
+
     writeFileSync(
       join(tmp, "foundry.toml"),
-      `[profile.default]\nsrc = "src"\nout = "out"\nlibs = []\n${solcLine}${offline ? "offline = true\n" : ""}\n[fuzz]\nruns = ${fuzzRuns}\n`,
+      `[profile.default]\nsrc = "src"\nout = "out"\nlibs = []\n${remapLine}${solcLine}${offline ? "offline = true\n" : ""}\n[fuzz]\nruns = ${fuzzRuns}\n`,
       "utf8",
     );
-    writeFileSync(join(srcDir, solName), req.contractSource, "utf8");
     writeFileSync(join(testDir, "Vm.sol"), VM_CHEATCODE_INTERFACE, "utf8");
-    writeFileSync(join(testDir, "LotusProbe.t.sol"), req.testContractSource, "utf8");
+    writeFileSync(join(testDir, "LotusProbe.t.sol"), testSource, "utf8");
 
     const forgeArgs = ["test", "--json", ...(offline ? ["--offline"] : [])];
     const proc = spawnSync(forgeBinary(), forgeArgs, {
