@@ -101,11 +101,7 @@ rules:
     languages: [solidity]
     severity: WARNING
     message: Predictable block attributes used in hash/randomness calculation can be manipulated by validators.
-    pattern-either:
-      - pattern: keccak256(..., block.timestamp, ...)
-      - pattern: keccak256(..., block.difficulty, ...)
-      - pattern: keccak256(..., block.prevrandao, ...)
-      - pattern: keccak256(..., blockhash(...), ...)
+    pattern-regex: 'keccak256\s*\([^;]*\b(?:block\.timestamp|block\.difficulty|block\.prevrandao|blockhash\s*\()'
   - id: solidity-unchecked-erc20-transfer
     languages: [solidity]
     severity: WARNING
@@ -119,23 +115,17 @@ rules:
     languages: [solidity]
     severity: INFO
     message: Inspect inline Yul assembly block for raw sstore, tstore, delegatecall, or memory-safety bugs.
-    pattern: |
-      assembly {
-        ...
-      }
+    pattern-regex: '\bassembly\s*(?:"[^"]*"\s*)?\{'
   - id: solidity-unchecked-arithmetic-block
     languages: [solidity]
     severity: INFO
     message: Inspect unchecked arithmetic block for overflow/underflow safety invariants.
-    pattern: |
-      unchecked {
-        ...
-      }
+    pattern-regex: '\bunchecked\s*\{'
   - id: solidity-create2-redeploy
     languages: [solidity]
     severity: WARNING
     message: Inspect CREATE2 deployment salt and metamorphic redeployment / front-running risks.
-    pattern: new $CONTRACT{salt: $SALT}(...)
+    pattern-regex: '\bnew\s+[A-Za-z_]\w*\s*\{[^}]*\bsalt\s*:'
   - id: solidity-chainlink-stale-price
     languages: [solidity]
     severity: WARNING
@@ -163,7 +153,7 @@ rules:
     languages: [solidity]
     severity: INFO
     message: Legacy pre-0.5 Solidity throw consumes all remaining gas; inspect legacy compiler semantics.
-    pattern: throw;
+    pattern-regex: '\bthrow\s*;'
   - id: solidity-erc20-approve-nonzero
     languages: [solidity]
     severity: INFO
@@ -174,19 +164,7 @@ rules:
     languages: [solidity]
     severity: ERROR
     message: Inspect flash-loan callback for strict msg.sender pool validation and initiator == address(this) verification.
-    pattern-either:
-      - pattern: |
-          function executeOperation(...) external ... {
-            ...
-          }
-      - pattern: |
-          function onFlashLoan(...) external ... {
-            ...
-          }
-      - pattern: |
-          function uniswapV3FlashCallback(...) external ... {
-            ...
-          }
+    pattern-regex: '\bfunction\s+(?:executeOperation|onFlashLoan|uniswapV3FlashCallback|pancakeCall|uniswapV2Call)\s*\('
   - id: solidity-bare-permit-dos
     languages: [solidity]
     severity: WARNING
@@ -221,8 +199,11 @@ rules:
       - pattern: $EL.innerHTML = $VAL
       - pattern: $EL.outerHTML = $VAL
       - pattern: document.write($VAL)
-      - pattern: |
-          dangerouslySetInnerHTML={{ __html: $VAL }}
+  - id: js-react-dangerously-set-inner-html
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: React dangerouslySetInnerHTML injects raw HTML; verify strict sanitization before rendering.
+    pattern-regex: 'dangerouslySetInnerHTML\s*=\s*\{\{'
   - id: js-sql-string-concat
     languages: [javascript, typescript]
     severity: ERROR
@@ -230,13 +211,16 @@ rules:
     pattern-either:
       - pattern: $DB.query("..." + $VAR, ...)
       - pattern: $DB.execute("..." + $VAR, ...)
-      - pattern: $DB.query(`...${$VAR}...`, ...)
+  - id: js-sql-template-literal
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Template-literal SQL interpolation risks SQL injection; use parameterized placeholders.
+    pattern-regex: '\.(?:query|execute)\s*\(\s*`[^`]*\$\{'
   - id: js-nosql-where-injection
     languages: [javascript, typescript]
     severity: ERROR
     message: MongoDB $where operator executes server-side JavaScript and risks NoSQL injection.
-    pattern: |
-      { $where: $EXPR }
+    pattern-regex: '["'']?\$where["'']?\s*:'
   - id: js-jwt-decode-unverified
     languages: [javascript, typescript]
     severity: ERROR
@@ -272,8 +256,7 @@ rules:
     languages: [javascript, typescript]
     severity: WARNING
     message: Inspect CORS configuration allowing credentials with wildcard or reflected origins.
-    pattern: |
-      cors({ ..., origin: true, credentials: true, ... })
+    pattern-regex: 'cors\s*\(\{[^}]*origin\s*:\s*(?:true|["'']\*["''])[^}]*credentials\s*:\s*true'
 
   # --- Python Security Rules ---
   - id: python-command-injection
@@ -321,7 +304,11 @@ rules:
       - pattern: $CUR.execute("..." % $ARGS)
       - pattern: $CUR.execute("...".format(...))
       - pattern: $CUR.execute("..." + $VAR)
-      - pattern: $CUR.execute(f"...")
+  - id: python-sql-fstring-injection
+    languages: [python]
+    severity: ERROR
+    message: SQL query constructed with an f-string instead of parameterized bindings.
+    pattern-regex: '\.execute\s*\(\s*f["'']'
   - id: python-xxe-xml-parse
     languages: [python]
     severity: WARNING
@@ -443,8 +430,7 @@ rules:
     languages: [go]
     severity: ERROR
     message: TLS certificate verification disabled via InsecureSkipVerify: true.
-    pattern: |
-      &tls.Config{..., InsecureSkipVerify: true, ...}
+    pattern-regex: 'InsecureSkipVerify\s*:\s*true'
   - id: go-html-xss
     languages: [go]
     severity: WARNING
@@ -461,10 +447,7 @@ rules:
     languages: [rust]
     severity: WARNING
     message: Inspect unsafe Rust block for memory safety, pointer aliasing, or transmute soundness.
-    pattern: |
-      unsafe {
-        ...
-      }
+    pattern-regex: '\bunsafe\s*\{'
   - id: rust-command-injection
     languages: [rust]
     severity: ERROR
@@ -474,7 +457,7 @@ rules:
     languages: [rust]
     severity: ERROR
     message: SQL query interpolated via format!(); use parameterized query bindings.
-    pattern: $DB.execute(format!(...))
+    pattern-regex: '\.(?:execute|query)\s*\(\s*&?\s*format!\s*\('
 
   # --- C / C++ Security Rules ---
   - id: cpp-unsafe-buffer-functions

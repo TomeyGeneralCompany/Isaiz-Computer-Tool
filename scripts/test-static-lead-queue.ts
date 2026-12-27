@@ -46,7 +46,7 @@ try {
   }
   assert.equal(dispatches,5);
   await processStaticLeadQueue(inspect);assert.equal(dispatches,5,"Completed leads must not repeat");
-  insert("offline-other","case.rs");
+  insert("offline-other","case.rb");
   await processStaticLeadQueue(inspect);
   assert.equal(notes("offline-other").staticInvestigation.state,"unsupported");
   insert("offline-retry","case.py");
