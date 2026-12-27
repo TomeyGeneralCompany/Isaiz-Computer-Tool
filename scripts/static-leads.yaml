@@ -342,7 +342,7 @@ rules:
   - id: go-tls-insecure-skip-verify
     languages: [go]
     severity: ERROR
-    message: TLS certificate verification disabled via InsecureSkipVerify: true.
+    message: "TLS certificate verification disabled via InsecureSkipVerify: true."
     pattern-regex: 'InsecureSkipVerify\s*:\s*true'
   - id: go-html-xss
     languages: [go]
