@@ -453,7 +453,7 @@ def analyze(repository, engine, target=None, targets=None):
             }
             complete = returncode == 0 and not data.get('errors') and data.get('success', True)
             complete = complete and skipped == 0
-            return {
+            result_obj = {
                 'status': 'completed' if complete else 'partial',
                 'complete': False,
                 'detectedLeads': len(leads),
@@ -461,6 +461,12 @@ def analyze(repository, engine, target=None, targets=None):
                 'leads': leads,
                 'limitation': STATIC_LIMITATION,
             }
+            if data.get('errors'):
+                result_obj['errors'] = [
+                    str(e.get('message', e))[:240] if isinstance(e, dict) else str(e)[:240]
+                    for e in data.get('errors', [])[:5]
+                ]
+            return result_obj
 
         # Slither engine
         raw_targets = []

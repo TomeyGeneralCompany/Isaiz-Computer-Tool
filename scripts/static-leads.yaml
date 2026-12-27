@@ -28,11 +28,6 @@ rules:
     severity: ERROR
     message: Inspect delegatecall target, calldata validation and storage layout alignment.
     pattern: $TARGET.delegatecall(...)
-  - id: solidity-callcode-deprecated
-    languages: [solidity]
-    severity: ERROR
-    message: Deprecated callcode() executes external bytecode in the caller's storage context.
-    pattern: $TARGET.callcode(...)
   - id: solidity-selfdestruct
     languages: [solidity]
     severity: ERROR
@@ -57,7 +52,6 @@ rules:
     pattern-either:
       - pattern: $TARGET.call(...)
       - pattern: $TARGET.call{...}(...)
-      - pattern: $TARGET.call.value(...)
   - id: solidity-eth-transfer
     languages: [solidity]
     severity: WARNING
@@ -90,13 +84,23 @@ rules:
                 ...
               }
       - pattern-not-regex: '(?s)^function\s+initialize\s*\([^)]*\)[^{]*\b(?:initializer|reinitializer|onlyOwner|onlyRole|onlyAdmin|onlyGovernance)\b'
+
+  # --- Additional Multi-Era Solidity & DeFi Rules ---
+  - id: solidity-callcode-deprecated
+    languages: [solidity]
+    severity: ERROR
+    message: Deprecated callcode() executes external bytecode in the caller's storage context.
+    pattern-regex: '\.\s*callcode\s*\('
+  - id: solidity-legacy-call-value
+    languages: [solidity]
+    severity: WARNING
+    message: Legacy pre-0.7 .call.value() external call; inspect return check and reentrancy protections.
+    pattern-regex: '\.\s*call\s*\.\s*value\s*\('
   - id: solidity-spot-price-oracle
     languages: [solidity]
     severity: WARNING
     message: Inspect AMM spot reserve or slot0 reads for flash-loan price manipulation risks.
-    pattern-either:
-      - pattern: $PAIR.getReserves()
-      - pattern: $POOL.slot0()
+    pattern-regex: '\.\s*(?:getReserves|slot0)\s*\('
   - id: solidity-weak-randomness
     languages: [solidity]
     severity: WARNING
@@ -106,11 +110,7 @@ rules:
     languages: [solidity]
     severity: WARNING
     message: ERC-20 transfer/transferFrom return value should be checked or wrapped with SafeERC20.
-    pattern-either:
-      - pattern: |
-          $TOKEN.transfer($TO, $AMT);
-      - pattern: |
-          $TOKEN.transferFrom($FROM, $TO, $AMT);
+    pattern-regex: '^\s*[A-Za-z_][\w.()\[\]]*\.\s*transfer(?:From)?\s*\([^;]+\)\s*;'
   - id: solidity-inline-assembly
     languages: [solidity]
     severity: INFO
@@ -130,25 +130,17 @@ rules:
     languages: [solidity]
     severity: WARNING
     message: Inspect Chainlink latestRoundData() for missing staleness, round completeness, and non-positive price checks.
-    pattern: $FEED.latestRoundData()
+    pattern-regex: '\.\s*latestRoundData\s*\('
   - id: solidity-divide-before-multiply
     languages: [solidity]
     severity: WARNING
     message: Integer division before multiplication can cause precision truncation to zero.
-    pattern: ($A / $B) * $C
+    pattern-regex: '\([^()]*\/[^()]*\)\s*\*'
   - id: solidity-arbitrary-upgrade-target
     languages: [solidity]
     severity: ERROR
     message: Inspect proxy upgradeTo / upgradeToAndCall authorization and UUPS _authorizeUpgrade guards.
-    pattern-either:
-      - pattern: |
-          function upgradeTo(...) external {
-            ...
-          }
-      - pattern: |
-          function _authorizeUpgrade(...) internal {
-            ...
-          }
+    pattern-regex: '\bfunction\s+(?:upgradeTo(?:AndCall)?|_authorizeUpgrade)\s*\('
   - id: solidity-legacy-throw
     languages: [solidity]
     severity: INFO
@@ -158,8 +150,7 @@ rules:
     languages: [solidity]
     severity: INFO
     message: Inspect ERC-20 approve() calls for allowance front-running or non-standard USDT zero-reset revert behavior.
-    pattern: $TOKEN.approve($SPENDER, $AMT);
-  # --- Additional Solidity DeFi Rules ---
+    pattern-regex: '\.\s*approve\s*\([^;]+\)\s*;'
   - id: solidity-flashloan-callback
     languages: [solidity]
     severity: ERROR
@@ -169,36 +160,24 @@ rules:
     languages: [solidity]
     severity: WARNING
     message: Bare EIP-2612 permit() without try/catch can be front-run to DoS the enclosing transaction.
-    pattern: $TOKEN.permit(...)
+    pattern-regex: '\.\s*permit\s*\('
 
   # --- JavaScript / TypeScript Security Rules ---
   - id: js-eval-code-injection
     languages: [javascript, typescript]
     severity: ERROR
     message: Dynamic code execution via eval() or Function() risks arbitrary code execution.
-    pattern-either:
-      - pattern: eval($X)
-      - pattern: new Function(...)
-      - pattern: vm.runInNewContext(...)
-      - pattern: vm.runInThisContext(...)
+    pattern-regex: '\b(?:eval\s*\(|new\s+Function\s*\(|vm\.runIn(?:New|This)Context\s*\()'
   - id: js-command-injection
     languages: [javascript, typescript]
     severity: ERROR
     message: Inspect child_process command execution for shell injection or untrusted arguments.
-    pattern-either:
-      - pattern: child_process.exec($CMD, ...)
-      - pattern: child_process.execSync($CMD, ...)
-      - pattern: exec($CMD, ...)
-      - pattern: execSync($CMD, ...)
-      - pattern: spawn($CMD, $ARGS, { shell: true, ... })
+    pattern-regex: '\b(?:child_process\s*\.\s*(?:exec|execSync|spawn|spawnSync)|execSync|spawnSync)\s*\('
   - id: js-dom-xss-sink
     languages: [javascript, typescript]
     severity: ERROR
     message: Unescaped HTML/DOM injection sink; verify strict sanitization before writing untrusted input.
-    pattern-either:
-      - pattern: $EL.innerHTML = $VAL
-      - pattern: $EL.outerHTML = $VAL
-      - pattern: document.write($VAL)
+    pattern-regex: '(?:\.\s*(?:innerHTML|outerHTML)\s*=|\bdocument\.write\s*\()'
   - id: js-react-dangerously-set-inner-html
     languages: [javascript, typescript]
     severity: ERROR
@@ -208,9 +187,7 @@ rules:
     languages: [javascript, typescript]
     severity: ERROR
     message: Dynamic SQL query concatenation risks SQL injection; use parameterized placeholders.
-    pattern-either:
-      - pattern: $DB.query("..." + $VAR, ...)
-      - pattern: $DB.execute("..." + $VAR, ...)
+    pattern-regex: '\.(?:query|execute)\s*\(\s*["''](?:SELECT|INSERT|UPDATE|DELETE)\b[^"'']*["'']\s*\+'
   - id: js-sql-template-literal
     languages: [javascript, typescript]
     severity: ERROR
@@ -225,33 +202,22 @@ rules:
     languages: [javascript, typescript]
     severity: ERROR
     message: jwt.decode() does not verify cryptographic signatures; use jwt.verify() with an explicit algorithm allowlist.
-    pattern-either:
-      - pattern: jwt.decode($TOKEN, ...)
-      - pattern: jwt.verify($TOKEN, $SECRET, { algorithms: ["none", ...] })
+    pattern-regex: '\bjwt\.decode\s*\('
   - id: js-prototype-pollution-assign
     languages: [javascript, typescript]
     severity: WARNING
     message: Inspect recursive object merge or __proto__/constructor key assignment for prototype pollution.
-    pattern-either:
-      - pattern: $OBJ[$KEY] = $VAL
-      - pattern: Object.assign($TARGET, $REQ.body)
+    pattern-regex: '(?:__proto__|prototype\s*\]|Object\.assign\s*\([^,]+,\s*req\.body)'
   - id: js-path-traversal-fs
     languages: [javascript, typescript]
     severity: WARNING
     message: Inspect filesystem read/write sink for path traversal and missing canonical root startsWith check.
-    pattern-either:
-      - pattern: fs.readFile($PATH, ...)
-      - pattern: fs.readFileSync($PATH, ...)
-      - pattern: fs.writeFileSync($PATH, ...)
-      - pattern: $RES.sendFile($PATH, ...)
+    pattern-regex: '\b(?:fs\.(?:readFile|readFileSync|writeFileSync)|res\.sendFile)\s*\('
   - id: js-ssrf-outbound-fetch
     languages: [javascript, typescript]
     severity: WARNING
     message: Inspect outbound HTTP client request URL for SSRF host/IP allowlisting.
-    pattern-either:
-      - pattern: fetch($URL, ...)
-      - pattern: axios.get($URL, ...)
-      - pattern: axios.post($URL, ...)
+    pattern-regex: '\b(?:axios\.(?:get|post|request)|fetch)\s*\('
   - id: js-cors-wildcard-credentials
     languages: [javascript, typescript]
     severity: WARNING
@@ -263,47 +229,27 @@ rules:
     languages: [python]
     severity: ERROR
     message: OS shell execution via os.system/os.popen or subprocess(..., shell=True) risks command injection.
-    pattern-either:
-      - pattern: os.system($CMD)
-      - pattern: os.popen($CMD)
-      - pattern: subprocess.Popen(..., shell=True, ...)
-      - pattern: subprocess.run(..., shell=True, ...)
-      - pattern: subprocess.call(..., shell=True, ...)
-      - pattern: subprocess.check_output(..., shell=True, ...)
+    pattern-regex: '(?:\bos\.(?:system|popen)\s*\(|\bsubprocess\.(?:Popen|run|call|check_output)\s*\([^)]*shell\s*=\s*True)'
   - id: python-eval-exec
     languages: [python]
     severity: ERROR
     message: Dynamic Python eval()/exec() executes arbitrary code.
-    pattern-either:
-      - pattern: eval($X)
-      - pattern: exec($X)
+    pattern-regex: '\b(?:eval|exec)\s*\('
   - id: python-unsafe-deserialization
     languages: [python]
     severity: ERROR
     message: Untrusted pickle/marshal/yaml/shelve deserialization can lead to arbitrary code execution.
-    pattern-either:
-      - pattern: pickle.loads($DATA)
-      - pattern: pickle.load($F)
-      - pattern: marshal.loads($DATA)
-      - pattern: shelve.open($PATH)
-      - pattern: yaml.load($DATA)
-      - pattern: yaml.unsafe_load($DATA)
+    pattern-regex: '\b(?:pickle\.loads?|marshal\.loads|shelve\.open|yaml\.(?:unsafe_load|load))\s*\('
   - id: python-ssti-template-injection
     languages: [python]
     severity: ERROR
     message: Server-side template injection sink (render_template_string / jinja2.Template).
-    pattern-either:
-      - pattern: flask.render_template_string($TMPL, ...)
-      - pattern: render_template_string($TMPL, ...)
-      - pattern: jinja2.Template($TMPL)
+    pattern-regex: '\b(?:render_template_string|jinja2\.Template)\s*\('
   - id: python-sql-injection
     languages: [python]
     severity: ERROR
     message: SQL query constructed with string formatting or concatenation instead of parameterized bindings.
-    pattern-either:
-      - pattern: $CUR.execute("..." % $ARGS)
-      - pattern: $CUR.execute("...".format(...))
-      - pattern: $CUR.execute("..." + $VAR)
+    pattern-regex: '\.execute\s*\(\s*["''](?:SELECT|INSERT|UPDATE|DELETE)\b[^"'']*["'']\s*(?:%|\+|\.format)'
   - id: python-sql-fstring-injection
     languages: [python]
     severity: ERROR
@@ -313,119 +259,86 @@ rules:
     languages: [python]
     severity: WARNING
     message: Standard Python XML parsers may be vulnerable to XXE / entity expansion; prefer defusedxml.
-    pattern-either:
-      - pattern: xml.etree.ElementTree.fromstring($DATA)
-      - pattern: xml.etree.ElementTree.parse($PATH)
-      - pattern: lxml.etree.fromstring($DATA)
+    pattern-regex: '\b(?:xml\.etree\.ElementTree|lxml\.etree)\.(?:fromstring|parse)\s*\('
   - id: python-ssrf-requests
     languages: [python]
     severity: WARNING
     message: Inspect outbound HTTP request URL for SSRF host/IP validation.
-    pattern-either:
-      - pattern: requests.get($URL, ...)
-      - pattern: requests.post($URL, ...)
-      - pattern: urllib.request.urlopen($URL, ...)
+    pattern-regex: '\b(?:requests\.(?:get|post|put|delete|request)|urllib\.request\.urlopen)\s*\('
   - id: python-archive-extractall
     languages: [python]
     severity: WARNING
     message: Archive extractall() can overwrite arbitrary files via ZipSlip/TarSlip without member path validation.
-    pattern: $ARCHIVE.extractall(...)
+    pattern-regex: '\.\s*extractall\s*\('
   - id: python-weak-crypto
     languages: [python]
     severity: WARNING
     message: Weak cryptographic hash (MD5/SHA-1) detected; use SHA-256+ or Argon2/PBKDF2 for passwords.
-    pattern-either:
-      - pattern: hashlib.md5(...)
-      - pattern: hashlib.sha1(...)
+    pattern-regex: '\bhashlib\.(?:md5|sha1)\s*\('
   - id: python-flask-debug-true
     languages: [python]
     severity: WARNING
     message: Flask debug=True exposes the interactive Werkzeug debugger and risks RCE.
-    pattern: $APP.run(..., debug=True, ...)
+    pattern-regex: '\.run\s*\([^)]*debug\s*=\s*True'
 
   # --- Java Security Rules ---
   - id: java-sql-injection
     languages: [java]
     severity: ERROR
     message: String-concatenated SQL passed to JDBC Statement risks SQL injection; use PreparedStatement.
-    pattern-either:
-      - pattern: $STMT.executeQuery($SQL + $VAR)
-      - pattern: $STMT.executeUpdate($SQL + $VAR)
-      - pattern: $STMT.execute($SQL + $VAR)
+    pattern-regex: '\.execute(?:Query|Update)?\s*\([^)]*\+'
   - id: java-command-injection
     languages: [java]
     severity: ERROR
     message: OS command execution via Runtime.exec() or ProcessBuilder; validate command and arguments strictly.
-    pattern-either:
-      - pattern: Runtime.getRuntime().exec(...)
-      - pattern: new ProcessBuilder(...)
+    pattern-regex: '\b(?:Runtime\.getRuntime\(\)\.exec|new\s+ProcessBuilder)\s*\('
   - id: java-unsafe-deserialization
     languages: [java]
     severity: ERROR
     message: Unsafe Java deserialization via ObjectInputStream/XMLDecoder/XStream/Jackson polymorphic typing.
-    pattern-either:
-      - pattern: new ObjectInputStream($IN).readObject()
-      - pattern: $OIS.readObject()
-      - pattern: new XMLDecoder($IN)
-      - pattern: $MAPPER.enableDefaultTyping(...)
+    pattern-regex: '\b(?:new\s+ObjectInputStream|new\s+XMLDecoder|enableDefaultTyping)\s*\('
   - id: java-xxe-factory
     languages: [java]
     severity: ERROR
     message: XML parser factory created without disabling external DTDs and entity resolution (XXE).
-    pattern-either:
-      - pattern: DocumentBuilderFactory.newInstance()
-      - pattern: SAXParserFactory.newInstance()
-      - pattern: XMLInputFactory.newInstance()
-      - pattern: TransformerFactory.newInstance()
+    pattern-regex: '\b(?:DocumentBuilderFactory|SAXParserFactory|XMLInputFactory|TransformerFactory)\.newInstance\s*\('
   - id: java-jndi-injection
     languages: [java]
     severity: ERROR
     message: JNDI lookup() with untrusted input risks arbitrary remote class loading and RCE.
-    pattern: $CTX.lookup($NAME)
+    pattern-regex: '\b(?:InitialContext|Context)[^;]*\.lookup\s*\('
   - id: java-spel-expression-injection
     languages: [java]
     severity: ERROR
     message: SpEL / ScriptEngine expression evaluation with untrusted input risks RCE.
-    pattern-either:
-      - pattern: $PARSER.parseExpression($EXPR)
-      - pattern: $ENGINE.eval($EXPR)
+    pattern-regex: '\b(?:parseExpression|ScriptEngineManager)\b'
   - id: java-ssrf-url-connection
     languages: [java]
     severity: WARNING
     message: Outbound URL connection with potentially untrusted URL; inspect for SSRF allowlisting.
-    pattern-either:
-      - pattern: new URL($U).openConnection()
-      - pattern: new URL($U).openStream()
+    pattern-regex: '\bnew\s+URL\s*\([^)]*\)\s*\.\s*open(?:Connection|Stream)\s*\('
   - id: java-spring-csrf-disabled
     languages: [java]
     severity: WARNING
     message: Spring Security CSRF protection explicitly disabled.
-    pattern: $HTTP.csrf().disable()
+    pattern-regex: '\.csrf\s*\(\s*\)\s*\.disable\s*\('
   - id: java-weak-crypto
     languages: [java]
     severity: WARNING
     message: Weak cryptographic algorithm (MD5/SHA-1/AES-ECB) detected.
-    pattern-either:
-      - pattern: MessageDigest.getInstance("MD5")
-      - pattern: MessageDigest.getInstance("SHA-1")
-      - pattern: Cipher.getInstance("AES/ECB/PKCS5Padding")
+    pattern-regex: '(?:MessageDigest\.getInstance\s*\(\s*"(?:MD5|SHA-1)"|Cipher\.getInstance\s*\(\s*"AES/ECB)'
 
   # --- Go Security Rules ---
   - id: go-command-injection
     languages: [go]
     severity: ERROR
     message: Inspect os/exec.Command arguments for shell injection or untrusted user input.
-    pattern-either:
-      - pattern: exec.Command($CMD, ...)
-      - pattern: exec.CommandContext($CTX, $CMD, ...)
+    pattern-regex: '\bexec\.Command(?:Context)?\s*\('
   - id: go-sql-injection
     languages: [go]
     severity: ERROR
     message: SQL query constructed with fmt.Sprintf or string concatenation instead of placeholders.
-    pattern-either:
-      - pattern: $DB.Query(fmt.Sprintf(...))
-      - pattern: $DB.Exec(fmt.Sprintf(...))
-      - pattern: $DB.Query($SQL + $VAR)
+    pattern-regex: '\.(?:Query|Exec)(?:Row|Context)?\s*\(\s*fmt\.Sprintf\s*\('
   - id: go-tls-insecure-skip-verify
     languages: [go]
     severity: ERROR
@@ -435,12 +348,12 @@ rules:
     languages: [go]
     severity: WARNING
     message: template.HTML bypasses html/template auto-escaping and risks XSS.
-    pattern: template.HTML($VAL)
+    pattern-regex: '\btemplate\.HTML\s*\('
   - id: go-ssrf-http-get
     languages: [go]
     severity: WARNING
     message: Inspect outbound HTTP request URL for SSRF host/IP allowlisting.
-    pattern: http.Get($URL)
+    pattern-regex: '\bhttp\.(?:Get|Post|NewRequest)\s*\('
 
   # --- Rust Security Rules ---
   - id: rust-unsafe-block
@@ -452,7 +365,7 @@ rules:
     languages: [rust]
     severity: ERROR
     message: Inspect std::process::Command execution for shell or untrusted argument injection.
-    pattern: Command::new($CMD)
+    pattern-regex: '\bCommand::new\s*\('
   - id: rust-sql-format-injection
     languages: [rust]
     severity: ERROR
@@ -464,15 +377,9 @@ rules:
     languages: [c, cpp]
     severity: ERROR
     message: Unbounded C string/buffer function risks stack or heap buffer overflow; use bounded equivalents.
-    pattern-either:
-      - pattern: strcpy($DST, $SRC)
-      - pattern: strcat($DST, $SRC)
-      - pattern: sprintf($BUF, ...)
-      - pattern: gets($BUF)
+    pattern-regex: '\b(?:strcpy|strcat|sprintf|gets)\s*\('
   - id: cpp-command-injection
     languages: [c, cpp]
     severity: ERROR
     message: Shell command execution via system() or popen() risks command injection.
-    pattern-either:
-      - pattern: system($CMD)
-      - pattern: popen($CMD, $MODE)
+    pattern-regex: '\b(?:system|popen)\s*\('
