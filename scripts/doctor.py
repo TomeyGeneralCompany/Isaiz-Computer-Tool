@@ -61,6 +61,10 @@ checks["deterministic_specialists"] = {
     "cargo_audit": (specialist_root / "bin/cargo-audit").is_file() or bool(shutil.which("cargo-audit")),
     "osv_scanner": (specialist_root / "bin/osv-scanner").is_file() or bool(shutil.which("osv-scanner")),
     "certora": bool(shutil.which("certoraRun")),
+    "vyper": (specialist_root / "bin/vyper").is_file() or (specialist_root / "python/bin/vyper").is_file() or bool(shutil.which("vyper")),
+    "go_test": bool(shutil.which("go")),
+    "cargo_test": bool(shutil.which("cargo")),
+    "c_sanitizer": bool(shutil.which("clang") or shutil.which("gcc")),
     "javaparser": (specialist_root / "javaparser-path.txt").is_file() or (specialist_root / "javaparser-core-3.26.3.jar").is_file(),
 }
 checks["workers"] = {

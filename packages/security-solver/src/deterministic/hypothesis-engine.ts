@@ -85,7 +85,7 @@ export interface SecurityHypothesis {
   statement: string;
   falsification: string;
   rationale: string;
-  recommendedProbeKind?: "solidity_sequence" | "html_reflection" | "path_construction";
+  recommendedProbeKind?: "solidity_sequence" | "html_reflection" | "path_construction" | "sql_construction" | "command_construction";
   recommendedAdapters: string[];
   witnesses: HypothesisWitness[];
   relational?: RelationalHypothesis;

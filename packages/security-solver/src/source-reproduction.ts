@@ -15,7 +15,7 @@ const digest = z.string().regex(/^[a-f0-9]{64}$/);
 import {javaSequenceSchema, type JavaSequence} from "./java-sequence";
 import {polyglotSequenceSchema,type PolyglotSequence} from "./polyglot-sequence";
 export const sourceProbeSpecSchema = z.object({file:z.string().min(1).max(4096),function:z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,79}(?:\.[A-Za-z][A-Za-z0-9_]{0,79})?$/),
-  kind:z.enum(["html_reflection","entry_html_reflection","path_construction","solidity_sequence","java_sequence","python_sequence","javascript_sequence"]),sequence:z.union([soliditySequenceSchema,javaSequenceSchema,polyglotSequenceSchema]).optional(),nonce:z.string().regex(/^[a-f0-9]{32}$/)}).strict().superRefine((spec,ctx)=>{
+  kind:z.enum(["html_reflection","entry_html_reflection","path_construction","sql_construction","command_construction","solidity_sequence","java_sequence","python_sequence","javascript_sequence"]),sequence:z.union([soliditySequenceSchema,javaSequenceSchema,polyglotSequenceSchema]).optional(),nonce:z.string().regex(/^[a-f0-9]{32}$/)}).strict().superRefine((spec,ctx)=>{
     if(spec.kind === "solidity_sequence") {
       if(!spec.file.endsWith(".sol") || !spec.function.includes(".") || !spec.sequence ||
          !soliditySequenceSchema.safeParse(spec.sequence).success ||
@@ -26,13 +26,13 @@ export const sourceProbeSpecSchema = z.object({file:z.string().min(1).max(4096),
          !(spec.sequence as JavaSequence)?.steps?.some(step=>step.method===spec.function.split(".")[1]))
         ctx.addIssue({code:z.ZodIssueCode.custom,message:"Java sequence must exercise selected Class.method"});
     } else if(spec.kind === "python_sequence" || spec.kind === "javascript_sequence") {
-      const extension=spec.kind==="python_sequence"?/\.py$/:/\.(?:js|mjs|cjs)$/;
+      const extension=spec.kind==="python_sequence"?/\.py$/:/\.(?:js|mjs|cjs|ts|tsx|jsx)$/;
       const parsed=polyglotSequenceSchema.safeParse(spec.sequence);
       if(!extension.test(spec.file) || spec.function.includes(".") || !parsed.success ||
          !parsed.data.steps.some(step=>step.method===spec.function))
         ctx.addIssue({code:z.ZodIssueCode.custom,message:"Stateful sequence must use the matching language and invoke the selected exported function"});
     } else if(spec.kind === "entry_html_reflection" &&
-        (!/\.(?:py|cjs|js|mjs|java)$/.test(spec.file) ||
+        (!/\.(?:py|cjs|js|mjs|ts|tsx|jsx|java)$/.test(spec.file) ||
          !/(?:handler|controller|gateway|route|entry|server)/i.test(spec.file) ||
          !/^[A-Za-z][A-Za-z0-9_]{0,79}(?:\.[A-Za-z][A-Za-z0-9_]{0,79})?$/.test(spec.function)))
       ctx.addIssue({code:z.ZodIssueCode.custom,message:"Entry probe requires a supported source-declared handler"});

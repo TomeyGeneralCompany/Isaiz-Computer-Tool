@@ -38,6 +38,7 @@ import {
 import {
   isFoundryAvailable,
   runFoundrySolidityTest,
+  buildMultiContractFoundryHarness,
 } from "./adapters/foundry-adapter";
 import {
   isAderynAvailable,
@@ -83,6 +84,16 @@ import {
   runOsvScannerAnalysis,
 } from "./adapters/polyglot-sast-adapter";
 import {
+  isVyperAvailable,
+  isGoAvailable,
+  isCargoAvailable,
+  isCSanitizerAvailable,
+  compileVyperContract,
+  runGoTestVerification,
+  runRustTestVerification,
+  runCCppSanitizerVerification,
+} from "./adapters/polyglot-verifier-adapter";
+import {
   isIsolatedJsSandboxAvailable,
   runFastCheckJsProbe,
   type FastCheckSecurityProperty,
@@ -107,7 +118,11 @@ export type EscalationAdapterName =
   | "eslint-security"
   | "pmd"
   | "gosec"
-  | "osv-scanner";
+  | "osv-scanner"
+  | "vyper-verifier"
+  | "go-test"
+  | "cargo-test"
+  | "c-sanitizer";
 
 export interface EscalationStepRecord {
   adapter: EscalationAdapterName;
@@ -165,6 +180,10 @@ export interface SpecializedEscalationHooks {
   runPmd?: (input: { file: string; source: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
   runGosec?: (input: { file: string; source: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
   runOsvScanner?: (input: { repositoryDir: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
+  runVyperVerifier?: (input: { file: string; source: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
+  runGoTest?: (input: { repositoryDir?: string; file: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
+  runRustTest?: (input: { repositoryDir?: string; file: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
+  runCSanitizer?: (input: { file: string; source: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
   isolatedJsEvaluator?: IsolatedJsBatchEvaluator;
 }
 
@@ -565,6 +584,20 @@ contract LotusClosedLoopFoundryTest {
 `,
       };
     }
+  }
+  // Multi-contract DeFi harness fallback (constructor args / mock ERC-20 / upgradeable initialize)
+  const multiHarness = buildMultiContractFoundryHarness({
+    targetFile: file,
+    targetContract: contractName,
+    targetSource: sourceCode,
+    targetFunction: fnName,
+  });
+  if (multiHarness) {
+    return {
+      contractFileName,
+      kind: "multi_contract_access_control",
+      testContractSource: multiHarness,
+    };
   }
   return null;
 }
@@ -1117,6 +1150,7 @@ export function runClosedLoopLeadAnalysis(input: ClosedLoopLeadInput): ClosedLoo
           contractSource: targetSource.content,
           contractFileName: synthesized.contractFileName,
           allSources: input.sources,
+          repositoryDir: input.repositoryDir,
           testContractSource: synthesized.testContractSource,
           fuzzRuns: 32,
           timeoutMs: 45_000,
@@ -1383,6 +1417,58 @@ export function runClosedLoopLeadAnalysis(input: ClosedLoopLeadInput): ClosedLoo
       addedFacts.push(...oRes.facts);
       if (oRes.facts.length > 0) escalatedAdapters.push("osv-scanner");
       steps.push({ adapter: "osv-scanner", attempted: true, reason: "OSV-Scanner offline lockfile SCA pass", status: "executed", factsAdded: oRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
+    }
+  }
+
+  // 17. Vyper compiler & bytecode dynamic verification
+  if (!provedUnsat && language === "vyper" && targetSource && (input.hooks?.runVyperVerifier || isVyperAvailable())) {
+    const t0 = Date.now();
+    const vRes = input.hooks?.runVyperVerifier
+      ? input.hooks.runVyperVerifier({ file: input.lead.path, source: targetSource.content, lead: input.lead })
+      : compileVyperContract(input.lead.path, targetSource.content, 20_000);
+    if (vRes.status === "completed") {
+      addedFacts.push(...vRes.facts);
+      if (vRes.facts.length > 0) escalatedAdapters.push("vyper-verifier");
+      steps.push({ adapter: "vyper-verifier", attempted: true, reason: "Vyper compiler & EVM bytecode verification", status: "executed", factsAdded: vRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
+    }
+  }
+
+  // 18. Go offline test verification
+  if (!provedUnsat && language === "go" && (input.hooks?.runGoTest || (input.repositoryDir && isGoAvailable()))) {
+    const t0 = Date.now();
+    const gRes = input.hooks?.runGoTest
+      ? input.hooks.runGoTest({ repositoryDir: input.repositoryDir, file: input.lead.path, lead: input.lead })
+      : runGoTestVerification({ repositoryDir: input.repositoryDir, file: input.lead.path, timeoutMs: 45_000 });
+    if (gRes.status === "completed") {
+      addedFacts.push(...gRes.facts);
+      if (gRes.facts.length > 0) escalatedAdapters.push("go-test");
+      steps.push({ adapter: "go-test", attempted: true, reason: "Go offline dynamic test verification", status: "executed", factsAdded: gRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
+    }
+  }
+
+  // 19. Rust / Solana / Anchor offline test verification
+  if (!provedUnsat && language === "rust" && (input.hooks?.runRustTest || (input.repositoryDir && isCargoAvailable()))) {
+    const t0 = Date.now();
+    const rRes = input.hooks?.runRustTest
+      ? input.hooks.runRustTest({ repositoryDir: input.repositoryDir, file: input.lead.path, lead: input.lead })
+      : runRustTestVerification({ repositoryDir: input.repositoryDir, file: input.lead.path, timeoutMs: 60_000 });
+    if (rRes.status === "completed") {
+      addedFacts.push(...rRes.facts);
+      if (rRes.facts.length > 0) escalatedAdapters.push("cargo-test");
+      steps.push({ adapter: "cargo-test", attempted: true, reason: "Rust/Anchor offline dynamic test verification", status: "executed", factsAdded: rRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
+    }
+  }
+
+  // 20. C/C++ AddressSanitizer & UndefinedBehaviorSanitizer dynamic verification
+  if (!provedUnsat && language === "c_cpp" && targetSource && (input.hooks?.runCSanitizer || isCSanitizerAvailable())) {
+    const t0 = Date.now();
+    const cRes = input.hooks?.runCSanitizer
+      ? input.hooks.runCSanitizer({ file: input.lead.path, source: targetSource.content, lead: input.lead })
+      : runCCppSanitizerVerification({ file: input.lead.path, source: targetSource.content, timeoutMs: 20_000 });
+    if (cRes.status === "completed") {
+      addedFacts.push(...cRes.facts);
+      if (cRes.facts.length > 0) escalatedAdapters.push("c-sanitizer");
+      steps.push({ adapter: "c-sanitizer", attempted: true, reason: "C/C++ ASan/UBSan dynamic memory-safety verification", status: "executed", factsAdded: cRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
     }
   }
 

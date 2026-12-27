@@ -46,7 +46,10 @@ if not file.is_relative_to('/repo'): raise ValueError('Source outside repository
 sys.path[:0]=['/repo/.tomey-python-deps','/repo',str(file.parent)]
 control='TOMEY_CONTROL_'+specification['nonce']
 attack=('<em data-tomey="'+specification['nonce']+'">TOMEY_PROBE</em>'
-        if specification['kind'] in ('html_reflection','entry_html_reflection') else '../../TOMEY_ESCAPE_'+specification['nonce'])
+        if specification['kind'] in ('html_reflection','entry_html_reflection')
+        else "TOMEY_SQL_' OR '1'='1_"+specification['nonce'] if specification['kind']=='sql_construction'
+        else 'TOMEY_CMD_$(id)_'+specification['nonce']+';echo' if specification['kind']=='command_construction'
+        else '../../TOMEY_ESCAPE_'+specification['nonce'])
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
     module_spec=importlib.util.spec_from_file_location('autohack_probe_target',str(file))
     module=importlib.util.module_from_spec(module_spec)
@@ -80,6 +83,21 @@ with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.St
         attack_url='http://localhost/?'+entry_parameter+'='+urllib.parse.quote(attack,safe='')
         normal=function(control_url)
         observed=function(attack_url)
+    elif specification['kind']=='command_construction':
+        import subprocess as _sub
+        _recorded=[]
+        def _spy_sys(cmd):
+            _recorded.append('SHELL:'+str(cmd)); return 0
+        def _spy_sub(*a,**kw):
+            cmd=a[0] if a else kw.get('args','')
+            prefix='SHELL:' if kw.get('shell') else 'ARGV:'
+            _recorded.append(prefix+str(cmd)); return ''
+        os.system=_spy_sys; os.popen=_spy_sys
+        _sub.run=_spy_sub; _sub.Popen=_spy_sub; _sub.call=_spy_sub; _sub.check_output=_spy_sub
+        _recorded.clear(); _r1=function(control)
+        normal='\n'.join(_recorded) if _recorded else (str(_r1) if _r1 is not None else '')
+        _recorded.clear(); _r2=function(attack)
+        observed='\n'.join(_recorded) if _recorded else (str(_r2) if _r2 is not None else '')
     elif specification['kind']!='python_sequence':
         normal=function(control)
         observed=function(attack)
@@ -134,9 +152,9 @@ def execution_capability(repository: Path, file: str, function: str, kind: str) 
             declared=bool(re.search(r'(?m)^\s*(?:async\s+)?def\s+'+
                                     re.escape(selected)+r'\s*\(',source))
         else:
-            declared=bool(re.search(r'\b(?:exports\.'+re.escape(selected)+
+            declared=bool(re.search(r'\b(?:(?:exports\.|export\s+(?:const|let|var)\s+)'+re.escape(selected)+
                 r'\s*=|(?:async\s+)?function\s+'+re.escape(selected)+
-                r'\s*\(|'+re.escape(selected)+r'\s*\([^)]*\)\s*\{)',source))
+                r'\s*\(|'+re.escape(selected)+r'\s*\([^)]*\)\s*(?::[^{=]+)?\{)',source))
         if not declared:
             return False,'Selected stateful method is not declared in the recorded source'
         return True,None
@@ -436,11 +454,11 @@ def run_probe(repository: Path, specification: dict, _dependency_round: int = 0)
     function=specification.get('function','')
     kind=specification.get('kind','')
     nonce=specification.get('nonce','')
-    if not isinstance(file,str) or len(file)>4096 or Path(file).suffix not in ('.py','.js','.mjs','.cjs','.sol','.java'): raise ValueError('Python, JavaScript, Java or Solidity source path required')
+    if not isinstance(file,str) or len(file)>4096 or Path(file).suffix not in ('.py','.js','.mjs','.cjs','.ts','.tsx','.jsx','.sol','.java'): raise ValueError('Python, JavaScript/TypeScript, Java or Solidity source path required')
     target=(repository/file).resolve(strict=True)
     if not target.is_relative_to(repository) or not target.is_file() or target.stat().st_size>256000: raise ValueError('Source outside repository or too large')
     if not isinstance(function,str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,79}(?:\.[A-Za-z][A-Za-z0-9_]{0,79})?',function): raise ValueError('Public top-level function name required')
-    if kind not in ('html_reflection','entry_html_reflection','path_construction','solidity_sequence','java_sequence','python_sequence','javascript_sequence','javascript_property_batch'): raise ValueError('Unsupported probe kind')
+    if kind not in ('html_reflection','entry_html_reflection','path_construction','sql_construction','command_construction','solidity_sequence','java_sequence','python_sequence','javascript_sequence','javascript_property_batch'): raise ValueError('Unsupported probe kind')
     if not isinstance(nonce,str) or not re.fullmatch(r'[a-f0-9]{32}',nonce): raise ValueError('Invalid probe nonce')
     language = 'python' if file.endswith('.py') else 'solidity' if file.endswith('.sol') else 'java' if file.endswith('.java') else 'javascript'
     if kind == 'entry_html_reflection' and (language not in ('python','javascript','java') or
@@ -719,6 +737,10 @@ def run_probe(repository: Path, specification: dict, _dependency_round: int = 0)
         normal,observed=data['control_output'],data['attack_output']
         if kind in ('html_reflection','entry_html_reflection'):
             matches=reflected_markup(data, nonce)
+        elif kind == 'sql_construction':
+            matches=(data['control_input'] in normal and "TOMEY_SQL_' OR '1'='1_" + nonce in observed)
+        elif kind == 'command_construction':
+            matches=(data['control_input'] in normal and ('TOMEY_CMD_$(id)_' + nonce + ';echo') in observed and ('ARGV:' not in observed or 'SHELL:' in observed))
         else:
             base=Path(os.path.normpath(normal)).parent
             attack_path=Path(os.path.normpath(observed))

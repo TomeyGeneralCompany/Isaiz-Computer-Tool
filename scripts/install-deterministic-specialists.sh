@@ -38,7 +38,8 @@ setup_python() {
     "libcst==1.9.0" "z3-solver==5.4.1.0" "tree-sitter==0.26.1" \
     "tree-sitter-python==0.25.0" "tree-sitter-javascript==0.25.0" \
     "tree-sitter-java==0.23.5"
-  "$ROOT/python/bin/python" -m pip install "bandit" "ruff" >/dev/null 2>&1 || true
+  "$ROOT/python/bin/python" -m pip install "bandit" "ruff" "vyper" >/dev/null 2>&1 || true
+  [[ -x "$ROOT/python/bin/vyper" ]] && ln -sf "$ROOT/python/bin/vyper" "$ROOT/bin/vyper" || true
   "$ROOT/python/bin/python" -m pip install "tree-sitter-solidity" "tree-sitter-go" "tree-sitter-rust" "tree-sitter-c" "tree-sitter-cpp" >/dev/null 2>&1 || true
   [[ -x "$ROOT/python/bin/bandit" ]] && ln -sf "$ROOT/python/bin/bandit" "$ROOT/bin/bandit" || true
   [[ -x "$ROOT/python/bin/ruff" ]] && ln -sf "$ROOT/python/bin/ruff" "$ROOT/bin/ruff" || true
@@ -255,6 +256,7 @@ export LOTUS_PYTHON="$ROOT/python/bin/python3"
   printf 'export PMD_BIN=%q\n' "$ROOT/bin/pmd"
   printf 'export GOSEC_BIN=%q\n' "$ROOT/bin/gosec"
   printf 'export OSV_SCANNER_BIN=%q\n' "$ROOT/bin/osv-scanner"
+  printf 'export VYPER_BIN=%q\n' "$ROOT/bin/vyper"
 } > "$ROOT/env.sh"
 echo "[SPECIALIST_VERSIONS]"
 python3 -m pip freeze 2>/dev/null | grep -E '^(libcst|z3-solver|tree-sitter)' || true

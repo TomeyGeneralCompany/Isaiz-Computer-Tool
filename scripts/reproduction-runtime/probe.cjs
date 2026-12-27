@@ -8,7 +8,11 @@ const spec = JSON.parse(fs.readFileSync('/spec.json', 'utf8'));
 const control = 'TOMEY_CONTROL_' + spec.nonce;
 const attack = ['html_reflection', 'entry_html_reflection'].includes(spec.kind)
   ? '<em data-tomey="' + spec.nonce + '">TOMEY_PROBE</em>'
-  : '../../TOMEY_ESCAPE_' + spec.nonce;
+  : spec.kind === 'sql_construction'
+    ? "TOMEY_SQL_' OR '1'='1_" + spec.nonce
+    : spec.kind === 'command_construction'
+      ? 'TOMEY_CMD_$(id)_' + spec.nonce + ';echo'
+      : '../../TOMEY_ESCAPE_' + spec.nonce;
 const output = process.stdout.write.bind(process.stdout);
 process.stdout.write = () => true; // Target logging must not corrupt the protocol.
 function emitError(error) {
@@ -29,8 +33,41 @@ function sourceFile(name) {
   if (fs.statSync(file).size > 256000) throw new Error('Source too large');
   return file;
 }
+async function loadJsOrTsModule(relFile) {
+  const absFile = sourceFile(relFile);
+  if (/\.(?:ts|tsx|jsx)$/i.test(absFile)) {
+    const raw = fs.readFileSync(absFile, 'utf8');
+    let transpiled = raw;
+    const nodeMod = require('node:module');
+    if (typeof nodeMod.stripTypeScriptTypes === 'function') {
+      transpiled = nodeMod.stripTypeScriptTypes(raw, { mode: 'transform' });
+    }
+    const outPath = path.join('/tmp', 'lotus_ts_' + createHash('sha256').update(absFile).digest('hex').slice(0, 12) + '.mjs');
+    fs.writeFileSync(outPath, transpiled, 'utf8');
+    return await import(pathToFileURL(outPath).href);
+  }
+  return await import(pathToFileURL(absFile).href);
+}
+
 async function javascript() {
-  const module = await import(pathToFileURL(sourceFile(spec.file)).href);
+  const recordedCommands = [];
+  if (spec.kind === 'command_construction') {
+    const cp = require('node:child_process');
+    const spy = (name) => (...args) => {
+      const cmd = typeof args[0] === 'string' ? args[0] : String(args[0] || '');
+      const opts = args.find((a) => a && typeof a === 'object' && !Array.isArray(a)) || {};
+      const shellFlag = name.startsWith('exec') || Boolean(opts.shell);
+      recordedCommands.push((shellFlag ? 'SHELL:' : 'ARGV:') + cmd + (Array.isArray(args[1]) ? ' ' + args[1].join(' ') : ''));
+      return '';
+    };
+    try {
+      cp.exec = spy('exec');
+      cp.execSync = spy('execSync');
+      cp.spawn = spy('spawn');
+      cp.spawnSync = spy('spawnSync');
+    } catch {}
+  }
+  const module = await loadJsOrTsModule(spec.file);
   const fn = module[spec.function] ?? module.default?.[spec.function];
   if (typeof fn !== 'function') throw new Error('Exported function required');
   if (spec.kind === 'entry_html_reflection') {
@@ -44,10 +81,19 @@ async function javascript() {
     const attackUrl = 'http://localhost/?' + param + '=' + encodeURIComponent(attack);
     return [await fn(controlUrl), await fn(attackUrl), controlUrl, attackUrl, param];
   }
+  if (spec.kind === 'command_construction') {
+    recordedCommands.length = 0;
+    const cRet = await fn(control);
+    const cOut = recordedCommands.length ? recordedCommands.join('\n') : String(cRet ?? '');
+    recordedCommands.length = 0;
+    const aRet = await fn(attack);
+    const aOut = recordedCommands.length ? recordedCommands.join('\n') : String(aRet ?? '');
+    return [cOut, aOut];
+  }
   return [await fn(control), await fn(attack)];
 }
 async function javascriptPropertyBatch() {
-  const module = await import(pathToFileURL(sourceFile(spec.file)).href);
+  const module = await loadJsOrTsModule(spec.file);
   const fn = module[spec.function] ?? module.default?.[spec.function];
   if (typeof fn !== 'function') throw new Error('Exported function required');
   const mode = spec.property || 'no_raw_html_reflection';
@@ -76,7 +122,7 @@ async function javascriptPropertyBatch() {
   return { property: mode, results };
 }
 async function javascriptSequence() {
-  const module = await import(pathToFileURL(sourceFile(spec.file)).href);
+  const module = await loadJsOrTsModule(spec.file);
   const sequence = spec.sequence;
   if (!sequence || !Array.isArray(sequence.steps) || sequence.steps.length < 2 ||
       sequence.steps.length > 12) throw new Error('Invalid stateful sequence');
@@ -160,7 +206,7 @@ contract TomeyERC1155ProbeHarness is ERC1155Upgradeable {
       .map(match=>path.posix.normalize(path.posix.join(path.posix.dirname(deployment.file),match[1])));
     if(!imports.includes(path.posix.normalize(spec.file)) ||
        !new RegExp('\\bcontract\\s+'+deployment.contract+
-         '\\s+is\\s+'+baseContract+'\\s*\\{').test(derivedText))
+         '\\s+is\\s+[^{]*\\b'+baseContract+'\\b[^{]*\\{').test(derivedText))
       throw new Error('Derived deployment must directly import and inherit the probed base');
   }
   const effectiveSpec = erc1155Harness ? {...spec, function: spec.function.replace('ERC1155Upgradeable.', harnessName + '.')} : spec;
@@ -291,12 +337,12 @@ contract TomeyERC1155ProbeHarness is ERC1155Upgradeable {
 }
 (async () => {
   if (spec.kind === 'javascript_property_batch') {
-    if (!/\.(?:js|mjs|cjs)$/.test(spec.file)) throw new Error('JavaScript source required');
+    if (!/\.(?:js|mjs|cjs|ts|tsx|jsx)$/.test(spec.file)) throw new Error('JavaScript/TypeScript source required');
     output(JSON.stringify(await javascriptPropertyBatch()));
     return;
   }
   if (spec.kind === 'javascript_sequence') {
-    if (!/\.(?:js|mjs|cjs)$/.test(spec.file)) throw new Error('JavaScript source required');
+    if (!/\.(?:js|mjs|cjs|ts|tsx|jsx)$/.test(spec.file)) throw new Error('JavaScript/TypeScript source required');
     output(JSON.stringify(await javascriptSequence()));
     return;
   }

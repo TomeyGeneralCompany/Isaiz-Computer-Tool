@@ -20,6 +20,7 @@ import { isBanditAvailable, isRuffAvailable } from "./adapters/bandit-adapter";
 import { isEslintAvailable } from "./adapters/eslint-security-adapter";
 import { isPmdAvailable, isSpotBugsAvailable } from "./adapters/java-sast-adapter";
 import { isGosecAvailable, isOsvScannerAvailable, isCargoAuditAvailable, isCertoraAvailable } from "./adapters/polyglot-sast-adapter";
+import { isVyperAvailable, isGoAvailable, isCargoAvailable, isCSanitizerAvailable } from "./adapters/polyglot-verifier-adapter";
 import { babelAstFactsAdapter } from "./adapters/babel-adapter";
 import { libCstFactsAdapter, isLibCstAvailable } from "./adapters/libcst-adapter";
 import { treeSitterFactsAdapter, isTreeSitterAvailable } from "./adapters/treesitter-adapter";
@@ -199,6 +200,10 @@ export const EXTERNAL_ADAPTER_CATALOG: readonly ExternalToolAdapterSpec[] = [
   { id: "gosec", name: "Gosec", role: "Go AST security analyzer", license: "Apache-2.0", languages: ["go"], status: "integrated", probeCommand: ["gosec", "-version"] },
   { id: "cargo-audit", name: "Cargo Audit", role: "Rust crate advisory & security vulnerability scanner", license: "MIT/Apache-2.0", languages: ["rust"], status: "integrated", probeCommand: ["cargo-audit", "audit", "--version"] },
   { id: "osv-scanner", name: "OSV-Scanner", role: "Cross-language lockfile & dependency vulnerability scanner", license: "Apache-2.0", languages: ["javascript", "python", "java", "go", "rust"], status: "integrated", probeCommand: ["osv-scanner", "--version"] },
+  { id: "vyper-verifier", name: "Vyper Compiler & Bytecode Verifier", role: "Vyper smart contract compilation & EVM bytecode verification", license: "Apache-2.0", languages: ["vyper"], status: "integrated", probeCommand: ["vyper", "--version"] },
+  { id: "go-test", name: "Go Offline Test Verifier", role: "Sandboxed offline Go test execution & JSON outcome verification", license: "BSD-3-Clause", languages: ["go"], status: "integrated", probeCommand: ["go", "version"] },
+  { id: "cargo-test", name: "Rust/Anchor Offline Test Verifier", role: "Sandboxed offline Cargo/Anchor unit & property test verification", license: "MIT/Apache-2.0", languages: ["rust"], status: "integrated", probeCommand: ["cargo", "--version"] },
+  { id: "c-sanitizer", name: "C/C++ ASan/UBSan Verifier", role: "AddressSanitizer & UndefinedBehaviorSanitizer dynamic memory-safety verification", license: "Apache-2.0/GPL", languages: ["c_cpp"], status: "integrated" },
 ];
 
 export interface AdapterAvailability {
@@ -255,6 +260,14 @@ export function detectAvailableAdapters(): AdapterAvailability[] {
       availableOnHost = isCargoAuditAvailable();
     } else if (spec.id === "osv-scanner") {
       availableOnHost = isOsvScannerAvailable();
+    } else if (spec.id === "vyper-verifier") {
+      availableOnHost = isVyperAvailable();
+    } else if (spec.id === "go-test") {
+      availableOnHost = isGoAvailable();
+    } else if (spec.id === "cargo-test") {
+      availableOnHost = isCargoAvailable();
+    } else if (spec.id === "c-sanitizer") {
+      availableOnHost = isCSanitizerAvailable();
     } else if (spec.probeCommand) {
       const root = process.env.PROJECT_ROOT || process.cwd();
       let cmd = spec.probeCommand[0];
