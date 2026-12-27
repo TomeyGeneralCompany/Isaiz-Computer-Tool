@@ -24,7 +24,7 @@ export async function declaredProbeTarget(path:string,selector:string,kind?:stri
   if(path.endsWith('.java'))return parts.length===2 &&
     new RegExp('\\b(?:class|interface|record|enum)\\s+'+parts[0]+'\\b').test(code) &&
     new RegExp('\\b'+escaped+'\\s*\\([^;{}]*\\)\\s*(?:throws\\s+[\\w.,\\s]+)?\\s*\\{').test(code);
-  if(/\.(?:js|mjs|cjs)$/.test(path))return parts.length===1 &&
+  if(/\.(?:js|mjs|cjs|ts|tsx|jsx)$/.test(path))return parts.length===1 &&
     (new RegExp('(?:\\bfunction\\s+|\\b(?:const|let|var)\\s+|\\bexports\\.|\\bmodule\\.exports\\.|\\bexport\\s+(?:async\\s+)?function\\s+)'+escaped+'\\b').test(code) ||
     new RegExp('\\b'+escaped+'\\s*[:=(]\\s*(?:async\\s*)?(?:function|\\([^)]*\\)\\s*=>)').test(code));
   return false;
@@ -50,9 +50,9 @@ export async function sourceDeclarationHints(path:string,limit=16):Promise<strin
     for(const m of code.matchAll(re))add(cls+'.'+m[1]);
   } else if(path.endsWith('.py')) {
     for(const m of code.matchAll(/^(?:async[ \t]+)?def[ \t]+([A-Za-z_$][\w$]*)[ \t]*\(/gm))add(m[1]);
-  } else if(/\.(?:js|mjs|cjs)$/.test(path)) {
+  } else if(/\.(?:js|mjs|cjs|ts|tsx|jsx)$/.test(path)) {
     for(const m of code.matchAll(/\b(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/g))add(m[1]);
-    for(const m of code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>)/g))add(m[1]);
+    for(const m of code.matchAll(/\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>)/g))add(m[1]);
   }
   return [...found];
 }
@@ -94,10 +94,10 @@ export async function javaProbeSelectorCompatible(path:string,selector:string):P
 }
 
 
-export type ProbeChoice={selector:string;kind:'html_reflection'|'path_construction'|'solidity_sequence';format:string};
+export type ProbeChoice={selector:string;kind:'html_reflection'|'path_construction'|'sql_construction'|'command_construction'|'solidity_sequence';format:string};
 /** Shared source-derived probe menu. A choice describes a supported request;
  * only the isolated verifier determines whether it executes successfully. */
-export async function probeChoices(path:string,kind:'html_reflection'|'path_construction'|'solidity_sequence',limit=24,displayPath=path):Promise<ProbeChoice[]> {
+export async function probeChoices(path:string,kind:'html_reflection'|'path_construction'|'sql_construction'|'command_construction'|'solidity_sequence',limit=24,displayPath=path):Promise<ProbeChoice[]> {
   if(kind==='solidity_sequence')return [];
   const names=path.endsWith('.java') ? await supportedJavaProbeHints(path,limit) : await sourceDeclarationHints(path,limit);
   const eligible:string[]=[];

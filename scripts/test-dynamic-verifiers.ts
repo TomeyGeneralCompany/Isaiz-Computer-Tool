@@ -5,8 +5,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { declaredProbeTarget, probeChoices } from "../packages/security-solver/src/probe-target-validation";
 import {
   buildProgramFactsGraph,
+  generateHypotheses,
   discoverFoundryDeployScripts,
   buildMultiContractFoundryHarness,
   parseVyperCombinedJson,
@@ -228,4 +230,47 @@ testMultiContractFoundryHarnessAndDeployScripts();
 testTypeScriptTranspileAndProbeLogic();
 testPythonSafeCommandAndSqlProbe();
 testPolyglotDynamicVerifierParsersAndEscalation();
+
+async function testOuterLoopHypothesesAndTsValidation() {
+  const graph = buildProgramFactsGraph({
+    sources: [
+      {
+        path: "api/search.ts",
+        content: `
+          export function findUser(q: string): string {
+            return db.query(\`SELECT * FROM users WHERE name = '\${q}'\`);
+          }
+          export const runTool = (arg: string): string => execSync(\`ls \${arg}\`);
+        `,
+      },
+    ],
+  });
+  const hyps = generateHypotheses(graph);
+  const sqlH = hyps.find((h) => h.selector === "findUser" && h.category === "sql_injection");
+  const cmdH = hyps.find((h) => h.selector === "runTool" && h.category === "command_or_eval");
+  assert.equal(sqlH?.recommendedProbeKind, "sql_construction", "Expected sql_construction probe recommendation");
+  assert.equal(cmdH?.recommendedProbeKind, "command_construction", "Expected command_construction probe recommendation");
+  assert.ok(sqlH?.recommendedAdapters.includes("eslint-security"));
+
+  const tmp = mkdtempSync(join(tmpdir(), "lotus-ptv-"));
+  try {
+    const tsFile = join(tmp, "search.ts");
+    writeFileSync(
+      tsFile,
+      `export function findUser(q: string): string { return q; }
+export const runTool = (arg: string): string => arg;
+`,
+      "utf8",
+    );
+    assert.equal(await declaredProbeTarget(tsFile, "findUser"), true);
+    assert.equal(await declaredProbeTarget(tsFile, "runTool"), true);
+    const choices = await probeChoices(tsFile, "sql_construction", 12);
+    assert.ok(choices.some((c) => c.selector === "findUser" && c.kind === "sql_construction"));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+  console.log("[PASS] Outer-loop hypothesis probe recommendations & TypeScript probe-target validation");
+}
+
+await testOuterLoopHypothesesAndTsValidation();
 console.log("\nALL DYNAMIC MULTI-CONTRACT & POLYGLOT VERIFIER TESTS PASSED!");

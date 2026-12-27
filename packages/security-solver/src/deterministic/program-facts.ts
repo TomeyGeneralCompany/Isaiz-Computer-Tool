@@ -1231,7 +1231,7 @@ export const javascriptStructuralFactsAdapter: ProgramFactsAdapter = {
   role: "Structural JS/TS entrypoint and sink extractor (upgradable via Babel Parser / Tree-sitter)",
   extract(input: AdapterExtractionInput): AdapterExtractionResult {
     const out: AdapterExtractionResult = { symbols: [], facts: [], edges: [] };
-    const fnRe = /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\s+([A-Za-z_$][\w$]*)\s*\(|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>)/;
+    const fnRe = /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\s+([A-Za-z_$][\w$]*)(?:\s*<[^>]+>)?\s*\(|(?:const|let|var)\s+([A-Za-z_$][\w$]*)(?:\s*:\s*[^=]+)?\s*=\s*(?:async\s*)?(?:<[^>]+>\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::\s*[^=]+)?=>)/;
     const guardRe = /\b(?:escapeHtml|sanitizeHtml|DOMPurify|encodeURIComponent|startsWith\s*\(\s*base|isAuthorized|requireAuth)\b/i;
     const rules = [
       { kind: "sink_html" as const, severity: "high" as const, re: /(?:innerHTML|outerHTML|document\.write|res\.send\s*\(|['"`]<(?:div|p|span|html|body|section|article|h[1-6]|li|a|script)\b)/i, label: "HTML markup construction/sink" },

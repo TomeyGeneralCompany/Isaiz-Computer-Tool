@@ -117,8 +117,8 @@ export function sourceImportsTarget(callerPath:string,targetPath:string,code:str
       const spec=match[1];
       if(!spec.startsWith('.'))continue;
       const imported=join(dirname(caller),spec).split(sep).join('/');
-      if([imported,imported+'.js',imported+'.cjs',imported+'.mjs',
-          imported+'/index.js',imported+'/index.cjs'].includes(target))return true;
+      if([imported,imported+'.js',imported+'.cjs',imported+'.mjs',imported+'.ts',imported+'.tsx',imported+'.jsx',
+          imported+'/index.js',imported+'/index.cjs',imported+'/index.ts',imported+'/index.tsx'].includes(target))return true;
     }
     return false;
   }

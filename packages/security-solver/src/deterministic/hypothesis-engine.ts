@@ -764,16 +764,30 @@ export function generateHypotheses(graph: ProgramFactsGraph): SecurityHypothesis
       });
     }
 
-    // 8. Command / eval / deserialization / SQL sinks
-    const criticalSinks = symFacts.filter(
-      (f) => f.kind === "sink_command" || f.kind === "sink_deserialization" || f.kind === "sink_sql",
-    );
-    if (criticalSinks.length) {
-      const topSink = criticalSinks[0];
+    // 8. Command / eval / deserialization / SQL sinks (emit one hypothesis per distinct sink class)
+    const criticalSinkKinds = ["sink_command", "sink_deserialization", "sink_sql"] as const;
+    const canProbeSqlOrCmd = sym.language === "javascript" || sym.language === "python" || sym.language === "java";
+    const criticalLangAdapters =
+      sym.language === "python" ? ["bandit", "ruff", "libcst", "semgrep", "joern"]
+      : sym.language === "javascript" ? ["eslint-security", "babel-parser", "semgrep", "joern"]
+      : sym.language === "java" ? ["pmd", "spotbugs", "javaparser", "semgrep", "joern"]
+      : sym.language === "go" ? ["gosec", "go-test", "semgrep", "joern"]
+      : sym.language === "rust" ? ["cargo-audit", "cargo-test", "semgrep"]
+      : sym.language === "c_cpp" ? ["c-sanitizer", "semgrep", "joern"]
+      : sym.language === "vyper" ? ["vyper-verifier", "tree-sitter"]
+      : ["joern", "semgrep", "z3"];
+    for (const sinkKind of criticalSinkKinds) {
+      const kindSinks = symFacts.filter((f) => f.kind === sinkKind);
+      if (!kindSinks.length) continue;
+      const topSink = kindSinks[0];
       const category: HypothesisCategory =
-        topSink.kind === "sink_command" ? "command_or_eval"
-        : topSink.kind === "sink_deserialization" ? "deserialization"
+        sinkKind === "sink_command" ? "command_or_eval"
+        : sinkKind === "sink_deserialization" ? "deserialization"
         : "sql_injection";
+      const probeKind =
+        canProbeSqlOrCmd && sinkKind === "sink_sql" ? ("sql_construction" as const)
+        : canProbeSqlOrCmd && sinkKind === "sink_command" ? ("command_construction" as const)
+        : undefined;
       pushUnique({
         id: hypothesisId(sym.file, sym.qualifiedName, category),
         language: sym.language,
@@ -782,12 +796,13 @@ export function generateHypotheses(graph: ProgramFactsGraph): SecurityHypothesis
         selector: sym.qualifiedName,
         category,
         priority: Math.min(98, 86 + staticBoost),
-        disposition: "needs_deeper_analysis",
-        statement: `Untrusted input reaching ${sym.qualifiedName} must not control ${topSink.kind.replace("sink_", "")} execution.`,
-        falsification: `Trace dataflow from external inputs to ${sym.file}:${topSink.line}; falsified if input is constant, validated, or parameterized.`,
+        disposition: probeKind ? "ready_for_experiment" : "needs_deeper_analysis",
+        statement: `Untrusted input reaching ${sym.qualifiedName} must not control ${sinkKind.replace("sink_", "")} execution.`,
+        falsification: `Trace dataflow or replay ${sym.qualifiedName} at ${sym.file}:${topSink.line}; falsified if input is constant, validated, or parameterized.`,
         rationale: `${sym.file}:${topSink.line} (${sym.qualifiedName}) reaches ${topSink.detail}.`,
-        recommendedAdapters: ["joern", "semgrep", "z3"],
-        witnesses: [...criticalSinks, ...staticFindings].map(toWitness),
+        recommendedProbeKind: probeKind,
+        recommendedAdapters: criticalLangAdapters,
+        witnesses: [...kindSinks, ...staticFindings].map(toWitness),
       });
     }
 

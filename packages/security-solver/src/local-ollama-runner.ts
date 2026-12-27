@@ -1154,7 +1154,7 @@ export async function runLocalAudit(
       }}}
     },required:["steps"]},
     action:{type:"string",enum:[...auditActionSchema.properties.action.enum,"verify_source","verify_python",...(workflow?["plan_probe","probe_intent","continue_inspection","assess_lead","defer_lead","request_source_context","discover_experiment","finalize_analysis","analysis_unavailable"]:[])]}}} : {...auditActionSchema,properties:{...auditActionSchema.properties,...(limits.finalSchema?{result:limits.finalSchema}:{})}};
-  const probePrompt = limits.verifyPython ? "\\nUse probe_intent with inspected path, exact query (or blank for a unique candidate), supported answer kind, hypothesis and optional sequence. The controller validates and executes the accepted request. Python top-level and exported JavaScript functions require one string input and string output. Java text probes support one text/byte argument. For Python and JavaScript stateful behavior, use python_sequence or javascript_sequence with a declarative factory (optional), constructor array and at least two steps {method,args,expected?}, all on the same object; state observations are not security findings. For Java methods with primitive/String args, use java_sequence with constructor args and method steps; calls share one instance. Do not use html_reflection for Java numeric/state methods. Solidity accepts state-changing sends and read assertions in a local EVM. Do not invent method names, expected values, or findings. " : "";
+  const probePrompt = limits.verifyPython ? "\\nUse probe_intent with inspected path, exact query (or blank for a unique candidate), supported answer kind, hypothesis and optional sequence. The controller validates and executes the accepted request. Python top-level and exported JavaScript/TypeScript (.js/.mjs/.cjs/.ts/.tsx/.jsx) functions require one string input and string output (supporting html_reflection, path_construction, sql_construction, and command_construction). Java text probes support one text/byte argument. For Python and JavaScript stateful behavior, use python_sequence or javascript_sequence with a declarative factory (optional), constructor array and at least two steps {method,args,expected?}, all on the same object; state observations are not security findings. For Java methods with primitive/String args, use java_sequence with constructor args and method steps; calls share one instance. Do not use html_reflection for Java numeric/state methods. Solidity accepts state-changing sends and read assertions in a local EVM. Do not invent method names, expected values, or findings. " : "";
   const availableTools = limits.verifyPython ? [...tools,{type:"function",function:{
     name:"verify_source",description:probePrompt,parameters:{type:"object",
       properties:{path:{type:"string"},query:{type:"string"},kind:{type:"string"},sequence:{type:"object",properties:{constructorArgs:{type:"array",items:{type:"string"}},constructor:{type:"array",items:{}},preparation:{type:"object"},steps:{type:"array",items:{type:"object",properties:{operation:{type:"string"},function:{type:"string"},method:{type:"string"},deploymentId:{type:"string"},account:{type:"string"},args:{type:"array",items:{}},sender:{type:"integer"},expect:{type:"string"},expected:{},valueWei:{type:"string"}}}}},required:["steps"]}},required:["path","query","kind"]},
@@ -2457,7 +2457,7 @@ export async function runLocalAudit(
       // Mandatory indexed transition: completed source acquisition advances to
       // controller-owned probe planning, never back to speculative source reads.
       const eligibleForProbe=[...new Set(limits.initialSourcePaths||[])].filter(path=>
-        path.startsWith('source-') && ['.sol','.java','.py','.js','.mjs','.cjs'].some(ext=>path.endsWith(ext)));
+        path.startsWith('source-') && ['.sol','.vy','.java','.py','.js','.mjs','.cjs','.ts','.tsx','.jsx','.go','.rs','.c','.h','.cpp','.hpp'].some(ext=>path.endsWith(ext)));
       const sourceStageComplete=!!workflow && (!stageLock || stageLock.currentStage!=='READ') && eligibleForProbe.length>0 &&
         eligibleForProbe.every(path=>terminalReadPages.has(path));
       if(sourceStageComplete && constraints?.action?.includes('read_file') &&
@@ -3233,7 +3233,7 @@ export async function runLocalAudit(
         const pendingPacket=pendingLead ? analysisPackets.get(pendingLead.id) : undefined;
         if(pendingPacket){
           activeLeadDossier=buildLeadDossier(pendingPacket);
-          if(activeLeadDossier.tier==="financial_high" && !enrichedLeadIds.has(pendingPacket.id) &&
+          if((activeLeadDossier.tier==="financial_high" || activeLeadDossier.tier==="privileged" || !pendingPacket.path.endsWith(".sol")) && !enrichedLeadIds.has(pendingPacket.id) &&
              deterministicProgramGraph && deterministicSourceSnapshots.length>0 &&
              process.env.LOTUS_DISABLE_ESCALATION!=="1"){
             enrichedLeadIds.add(pendingPacket.id);
@@ -3243,6 +3243,7 @@ export async function runLocalAudit(
                 lead:{leadId:pendingPacket.id,path:pendingPacket.path,selector:pendingPacket.selector,sourceEvidence:pendingPacket.sourceEvidence},
                 sources:deterministicSourceSnapshots,
                 cache:deterministicEscalationCache,
+                repositoryDir:cwd,
               });
               if(closedLoop.addedFacts.length>0 || closedLoop.addedEdges.length>0){
                 deterministicProgramGraph=closedLoop.updatedGraph;
@@ -4103,7 +4104,7 @@ export async function runLocalAudit(
             try {
               const full=await safePath(action.path);
               valid=await declaredProbeTarget(full,action.query);
-              if(!valid)menu=await probeChoices(full,action.answer as 'html_reflection'|'path_construction',24,action.path);
+              if(!valid)menu=await probeChoices(full,action.answer as 'html_reflection'|'path_construction'|'sql_construction'|'command_construction',24,action.path);
             }catch{}
             if(!valid) {
               const feedback='Controller source probe menu: '+JSON.stringify(menu)+
@@ -4117,7 +4118,7 @@ export async function runLocalAudit(
           }
           if(['python_sequence','javascript_sequence'].includes(action.answer)) {
             const parsed=polyglotSequenceSchema.safeParse(action.sequence);
-            const extension=action.answer==='python_sequence'?/\.py$/:/\.(?:js|mjs|cjs)$/;
+            const extension=action.answer==='python_sequence'?/\.py$/:/\.(?:js|mjs|cjs|ts|tsx|jsx)$/;
             if(!extension.test(action.path) || !parsed.success ||
                !parsed.data.steps.some(step=>step.method===action.query)) {
               const feedback='Controller stateful execution requires a source-grounded '+
@@ -4825,7 +4826,7 @@ export async function runLocalAudit(
             const page = JSON.parse(output) as typeof rawPage;
             // Present grounded choices as soon as a file's last page is read,
             // before Qwen needs to invent a probe target or a Solidity sequence.
-            if(workflow && page.nextOffset===null && ['.sol','.py','.js','.mjs','.cjs','.java'].some(ext=>full.endsWith(ext))) {
+            if(workflow && page.nextOffset===null && ['.sol','.py','.js','.mjs','.cjs','.ts','.tsx','.jsx','.java'].some(ext=>full.endsWith(ext))) {
               try {
                 const menu=full.endsWith('.sol')
                   ? await solidityIndex.probeMenu(full,16)

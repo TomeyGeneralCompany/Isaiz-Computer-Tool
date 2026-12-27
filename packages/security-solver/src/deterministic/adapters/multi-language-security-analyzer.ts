@@ -731,7 +731,7 @@ export function analyzeSourceFileMultiLanguage(file: string, content: string): A
       file,
       lang,
       content,
-      /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\s+([A-Za-z_$][\w$]*)|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\([^)]*\)\s*=>)/,
+      /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\s+([A-Za-z_$][\w$]*)(?:\s*<[^>]+>)?\s*\(|(?:const|let|var)\s+([A-Za-z_$][\w$]*)(?:\s*:\s*[^=]+)?\s*=\s*(?:async\s*)?(?:<[^>]+>\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::\s*[^=]+)?=>)/,
     );
     facts = analyzeJavaScriptDeep(file, content, symbols);
   } else if (lang === "python") {
