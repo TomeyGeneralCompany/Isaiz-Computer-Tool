@@ -151,9 +151,9 @@ assert.ok(revisedRunner.includes("[REPEATED_READ_BLOCKED]"),
   "completed-page repetition must change the next allowed action rather than reset its warning counter");
 assert.ok(revisedRunner.includes("blockCompletedReadsUntil=Math.max(blockCompletedReadsUntil,turn+4)"),
   "recovery must bound repeated page requests while leaving other actions available");
-assert.ok(revisedRunner.includes(String.raw`p!==path && /\.(?:py|js|mjs|cjs|java|sol)$/.test(p)`),
+assert.ok(revisedRunner.includes(String.raw`p!==path && /\.(?:py|js|mjs|cjs|ts|tsx|jsx|java|sol|vy|go|rs|c|h|cpp|hpp)$/.test(p)`),
   "post-probe caller discovery must recognize actual source file extensions");
-assert.ok(!revisedRunner.includes(String.raw`p!==path && /\\.(?:py|js|mjs|cjs|java|sol)$/.test(p)`),
+assert.ok(!/p!==path && \/\\\\\./.test(revisedRunner),
   "post-probe caller discovery must not match a literal backslash");
 
 assert.ok(revisedRunner.includes("[POST_PROBE_RECOVERY]"),"repeated invalid conclusions should trigger source rereading");
@@ -166,8 +166,8 @@ assert.ok(revisedRunner.includes('A supported source probe HAS completed|no test
 // Recovery regex regression: the source must use single-escaped regex tokens.
 const recoveryRegexSource = await readFile(new URL("../packages/security-solver/src/local-ollama-runner.ts", import.meta.url), "utf8");
 assert.ok(recoveryRegexSource.includes(String.raw`/\b([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*)\b/`), "recovery must match real function selectors");
-assert.ok(recoveryRegexSource.includes(String.raw`/\.(?:java|py|js|mjs|cjs|sol)$/`), "recovery must match supported file extensions");
-assert.equal("ERC1155Upgradeable.sol".match(/\.(?:java|py|js|mjs|cjs|sol)$/)?.[0], ".sol");
+assert.ok(recoveryRegexSource.includes(String.raw`/\.(?:java|py|js|mjs|cjs|ts|tsx|jsx|sol)$/`), "recovery must match supported file extensions");
+assert.equal("ERC1155Upgradeable.sol".match(/\.(?:java|py|js|mjs|cjs|ts|tsx|jsx|sol)$/)?.[0], ".sol");
 assert.equal("Vault.deposit".match(/\b([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*)\b/)?.[1], "Vault.deposit");
 
 

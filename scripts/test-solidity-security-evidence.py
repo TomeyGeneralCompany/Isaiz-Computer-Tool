@@ -765,7 +765,8 @@ credit[recipient]+=v;totalCredit+=v;}
                     os.environ["TOMEY_SOLC_CACHE"] = prev
 
         self.assertEqual(static_mod.detect_solc_pkg("pragma solidity 0.8.4;"), "solc_0_8_4")
-        self.assertEqual(static_mod.detect_solc_pkg("pragma solidity ^0.8.0;"), "solc_0_8_4")
+        self.assertEqual(static_mod.detect_solc_pkg("pragma solidity ^0.8.0;"), "solc")
+        self.assertEqual(static_mod.detect_solc_pkg("pragma solidity >=0.8.0 <0.8.10;"), "solc_0_8_4")
         self.assertEqual(static_mod.detect_solc_pkg("pragma solidity 0.5.16;"), "solc_0_5")
         self.assertEqual(static_mod.detect_solc_pkg("pragma solidity ^0.6.12;"), "solc_0_6")
         self.assertEqual(static_mod.detect_solc_pkg("pragma solidity 0.7.6;"), "solc_0_7")

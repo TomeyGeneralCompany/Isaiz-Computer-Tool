@@ -349,16 +349,17 @@ export function runCCppSanitizerVerification(req: {
     const run = spawnSync(binPath, [], {
       encoding: "utf8",
       timeout: 8_000,
-      env: { ASAN_OPTIONS: "detect_leaks=0:halt_on_error=0", UBSAN_OPTIONS: "print_stacktrace=1" },
+      env: { ...process.env, ASAN_OPTIONS: "detect_leaks=0:halt_on_error=0", UBSAN_OPTIONS: "print_stacktrace=1" },
     });
-    const facts = parseSanitizerOutput(run.stderr || "", req.file);
+    const stderrText = String(run.stderr || "");
+    const facts = parseSanitizerOutput(stderrText, req.file);
     return {
       adapter: "c-sanitizer",
       language: "c_cpp",
       status: "completed",
       passedCount: facts.length === 0 && run.status === 0 ? 1 : 0,
       failedCount: facts.length > 0 ? facts.length : run.status === 0 ? 0 : 1,
-      cases: [{ name: req.file, passed: facts.length === 0 && run.status === 0, output: (run.stderr || "").slice(0, 400) }],
+      cases: [{ name: req.file, passed: facts.length === 0 && run.status === 0, output: stderrText.slice(0, 400) }],
       facts,
     };
   } finally {
