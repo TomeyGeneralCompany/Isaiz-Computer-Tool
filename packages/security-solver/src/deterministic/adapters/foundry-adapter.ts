@@ -42,8 +42,19 @@ export interface FoundryProbeResult {
   error?: string;
 }
 
-const VM_CHEATCODE_INTERFACE = `// SPDX-License-Identifier: MIT
-pragma solidity >=0.6.0 <0.9.0;
+function buildVmInterface(sourceCode: string): string {
+  const m = /\bpragma\s+solidity\s+([^;]+);/i.exec(sourceCode);
+  const pragma = m ? m[1].trim() : "";
+  const isLegacy04 = /\b0\.4\./.test(pragma);
+  const isLegacy05 = /\b0\.5\./.test(pragma);
+  const pragmaLine = isLegacy04
+    ? "pragma solidity >=0.4.18 <0.9.0;"
+    : isLegacy05
+      ? "pragma solidity >=0.5.0 <0.9.0;"
+      : "pragma solidity >=0.6.0 <0.9.0;";
+  const bytesArg = isLegacy04 ? "bytes" : "bytes calldata";
+  return `// SPDX-License-Identifier: MIT
+${pragmaLine}
 
 interface Vm {
     function prank(address) external;
@@ -53,10 +64,24 @@ interface Vm {
     function warp(uint256) external;
     function roll(uint256) external;
     function expectRevert() external;
-    function expectRevert(bytes calldata) external;
+    function expectRevert(${bytesArg}) external;
     function assume(bool) external;
 }
 `;
+}
+
+export function inferFoundrySolcVersion(sourceCode: string): string | undefined {
+  const m = /\bpragma\s+solidity\s+([^;]+);/i.exec(sourceCode);
+  if (!m) return undefined;
+  const p = m[1].trim();
+  const exact = /^(?:=\s*)?(0\.\d+\.\d+)(?:\s|$)/.exec(p);
+  if (exact) return exact[1];
+  if (/\b0\.4\./.test(p)) return "0.4.26";
+  if (/\b0\.5\./.test(p)) return "0.5.17";
+  if (/\b0\.6\./.test(p)) return "0.6.12";
+  if (/\b0\.7\./.test(p)) return "0.7.6";
+  return undefined;
+}
 
 export function forgeBinary(): string {
   const configured = process.env.FORGE_BIN?.trim();
@@ -159,7 +184,8 @@ export function runFoundrySolidityTest(req: FoundryProbeRequest): FoundryProbeRe
     const solName = basename(req.contractFileName || req.file || "Target.sol").replace(/[^A-Za-z0-9_.-]/g, "_");
     const normEntry = (req.file || solName).replace(/\\/g, "/").replace(/^\.\//, "");
     const fuzzRuns = Math.max(16, Math.min(req.fuzzRuns ?? 64, 512));
-    const solcLine = req.solcVersion ? `solc_version = "${req.solcVersion}"\n` : "";
+    const effectiveSolc = req.solcVersion || inferFoundrySolcVersion(req.contractSource);
+    const solcLine = effectiveSolc ? `solc_version = "${effectiveSolc}"\n` : "";
     const offline = req.offline ?? process.env.LOTUS_FOUNDRY_OFFLINE === "1";
 
     const remappings = new Set<string>();
@@ -184,6 +210,23 @@ export function runFoundrySolidityTest(req: FoundryProbeRequest): FoundryProbeRe
             remappings.add(`${parts[0]}/=src/${clean.slice(0, nmIdx + "node_modules/".length)}${parts[0]}/`);
           }
         }
+        const libIdx = clean.indexOf("lib/");
+        if (libIdx >= 0) {
+          const afterLib = clean.slice(libIdx + "lib/".length);
+          const parts = afterLib.split("/");
+          if (parts[0]) {
+            const libPrefix = `src/${clean.slice(0, libIdx + "lib/".length)}${parts[0]}`;
+            if (parts[1] === "contracts") {
+              remappings.add(`${parts[0]}/=${libPrefix}/contracts/`);
+              if (parts[0] === "openzeppelin-contracts") remappings.add(`@openzeppelin/contracts/=${libPrefix}/contracts/`);
+              else if (parts[0] === "openzeppelin-contracts-upgradeable") remappings.add(`@openzeppelin/contracts-upgradeable/=${libPrefix}/contracts/`);
+            } else if (parts[1] === "src") {
+              remappings.add(`${parts[0]}/=${libPrefix}/src/`);
+            } else {
+              remappings.add(`${parts[0]}/=${libPrefix}/`);
+            }
+          }
+        }
       }
       const entryDest = join(srcDir, normEntry);
       mkdirSync(dirname(entryDest), { recursive: true });
@@ -203,7 +246,7 @@ export function runFoundrySolidityTest(req: FoundryProbeRequest): FoundryProbeRe
       `[profile.default]\nsrc = "src"\nout = "out"\nlibs = []\n${remapLine}${solcLine}${offline ? "offline = true\n" : ""}\n[fuzz]\nruns = ${fuzzRuns}\n`,
       "utf8",
     );
-    writeFileSync(join(testDir, "Vm.sol"), VM_CHEATCODE_INTERFACE, "utf8");
+    writeFileSync(join(testDir, "Vm.sol"), buildVmInterface(req.contractSource), "utf8");
     writeFileSync(join(testDir, "LotusProbe.t.sol"), testSource, "utf8");
 
     const forgeArgs = ["test", "--json", ...(offline ? ["--offline"] : [])];

@@ -36,6 +36,7 @@ setup_python() {
     "libcst==1.9.0" "z3-solver==5.4.1.0" "tree-sitter==0.26.1" \
     "tree-sitter-python==0.25.0" "tree-sitter-javascript==0.25.0" \
     "tree-sitter-java==0.23.5"
+  "$ROOT/python/bin/python" -m pip install "tree-sitter-solidity" >/dev/null 2>&1 || true
   "$ROOT/python/bin/python3" - <<'PY'
 import libcst, z3, tree_sitter, tree_sitter_python, tree_sitter_java, tree_sitter_javascript
 assert z3.Solver().check() == z3.sat
@@ -107,14 +108,74 @@ setup_joern() {
   "$ROOT/bin/joern-parse" --help >/dev/null
   echo "$(dirname "$parser")" > "$ROOT/joern-path.txt"
 }
+setup_solhint() {
+  if [[ -x "$ROOT/bin/solhint" ]] && "$ROOT/bin/solhint" --version >/dev/null 2>&1; then
+    echo "[SPECIALIST_CACHED] solhint already verified"; return 0
+  fi
+  mkdir -p "$ROOT/solhint"
+  npm install --prefix "$ROOT/solhint" --ignore-scripts --no-audit --no-fund solhint@5.0.5
+  ln -sf "$ROOT/solhint/node_modules/.bin/solhint" "$ROOT/bin/solhint"
+  "$ROOT/bin/solhint" --version
+}
+setup_halmos() {
+  if [[ -x "$ROOT/bin/halmos" ]] && "$ROOT/bin/halmos" --version >/dev/null 2>&1; then
+    echo "[SPECIALIST_CACHED] halmos already verified"; return 0
+  fi
+  python3 -m venv "$ROOT/halmos"
+  "$ROOT/halmos/bin/python" -m pip install --upgrade pip wheel
+  "$ROOT/halmos/bin/python" -m pip install halmos
+  ln -sf "$ROOT/halmos/bin/halmos" "$ROOT/bin/halmos"
+  "$ROOT/bin/halmos" --version
+}
+setup_aderyn() {
+  if [[ -x "$ROOT/bin/aderyn" ]] && "$ROOT/bin/aderyn" --version >/dev/null 2>&1; then
+    echo "[SPECIALIST_CACHED] aderyn already verified"; return 0
+  fi
+  local url="https://github.com/Cyfrin/aderyn/releases/latest/download/aderyn-x86_64-unknown-linux-gnu.tar.xz"
+  local file="$ROOT/downloads/aderyn-linux-amd64.tar.xz"
+  fetch "$url" "$file"
+  mkdir -p "$ROOT/aderyn"
+  tar -xJf "$file" -C "$ROOT/aderyn"
+  local bin; bin="$(find "$ROOT/aderyn" -maxdepth 3 -type f -name aderyn | head -1)"; [[ -n "$bin" ]]
+  chmod +x "$bin"; ln -sf "$bin" "$ROOT/bin/aderyn"
+  "$ROOT/bin/aderyn" --version
+}
+setup_echidna() {
+  if [[ -x "$ROOT/bin/echidna" ]] && "$ROOT/bin/echidna" --version >/dev/null 2>&1; then
+    echo "[SPECIALIST_CACHED] echidna already verified"; return 0
+  fi
+  local url="https://github.com/crytic/echidna/releases/download/v2.2.7/echidna-2.2.7-x86_64-linux.tar.gz"
+  local file="$ROOT/downloads/echidna_v2.2.7_linux.tar.gz"
+  fetch "$url" "$file"
+  tar -xzf "$file" -C "$ROOT/bin"
+  chmod +x "$ROOT/bin/echidna"; "$ROOT/bin/echidna" --version
+}
+setup_medusa() {
+  if [[ -x "$ROOT/bin/medusa" ]] && "$ROOT/bin/medusa" --version >/dev/null 2>&1; then
+    echo "[SPECIALIST_CACHED] medusa already verified"; return 0
+  fi
+  local url="https://github.com/crytic/medusa/releases/download/v0.1.7/medusa-linux-x64.tar.gz"
+  local file="$ROOT/downloads/medusa_v0.1.7_linux.tar.gz"
+  fetch "$url" "$file"
+  tar -xzf "$file" -C "$ROOT/bin"
+  chmod +x "$ROOT/bin/medusa"; "$ROOT/bin/medusa" --version
+}
+
 attempt python-specialists setup_python
 attempt javaparser setup_javaparser
 attempt foundry setup_foundry
-if [[ "$MODE" == "full" ]]; then
+attempt solhint setup_solhint
+if [[ "$MODE" == "full" || "$MODE" == "solidity" ]]; then
+  attempt aderyn setup_aderyn
+  attempt halmos setup_halmos
+  attempt echidna setup_echidna
+  attempt medusa setup_medusa
   attempt mythril setup_mythril
-  attempt joern setup_joern
+  if [[ "$MODE" == "full" ]]; then
+    attempt joern setup_joern
+  fi
 else
-  echo "[SPECIALIST_SKIPPED] mythril,joern (mode=core; pass --full to install)"
+  echo "[SPECIALIST_SKIPPED] aderyn,halmos,echidna,medusa,mythril,joern (mode=core; pass --solidity or --full to install)"
 fi
 export MYTHRIL_BIN="$ROOT/mythril/bin/myth"
 export JOERN_HOME="$(cat "$ROOT/joern-path.txt" 2>/dev/null || echo "$ROOT/joern")"
@@ -126,6 +187,11 @@ export LOTUS_PYTHON="$ROOT/python/bin/python3"
   printf 'export JOERN_HOME=%q\n' "$JOERN_HOME"
   printf 'export JAVAPARSER_JAR=%q\n' "$JAVAPARSER_JAR"
   printf 'export LOTUS_PYTHON=%q\n' "$LOTUS_PYTHON"
+  printf 'export ADERYN_BIN=%q\n' "$ROOT/bin/aderyn"
+  printf 'export HALMOS_BIN=%q\n' "$ROOT/bin/halmos"
+  printf 'export ECHIDNA_BIN=%q\n' "$ROOT/bin/echidna"
+  printf 'export MEDUSA_BIN=%q\n' "$ROOT/bin/medusa"
+  printf 'export SOLHINT_BIN=%q\n' "$ROOT/bin/solhint"
 } > "$ROOT/env.sh"
 echo "[SPECIALIST_VERSIONS]"
 python3 -m pip freeze 2>/dev/null | grep -E '^(libcst|z3-solver|tree-sitter)' || true

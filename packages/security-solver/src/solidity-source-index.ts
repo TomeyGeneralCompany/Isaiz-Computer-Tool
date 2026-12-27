@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { canonicalElementaryAbiType } from './solidity-abi-types';
+import { parseSolidityUniversal } from './deterministic/adapters/solidity-universal-parser';
 const exec = promisify(execFile);
 type Parsed = { text:string; ast:ReturnType<typeof parse> };
 type Unit = Parsed & { path:string; imports:Map<ImportDirective,Unit>; unresolved:string[] };
@@ -47,7 +48,7 @@ export class SoliditySourceIndex {
       if(parsed) {cache.delete(key);cache.set(key,parsed);}
       else {
         this.signal?.throwIfAborted();
-        parsed={text,ast:parse(text,{range:true,loc:true})};
+        parsed={text,ast:parseSolidityUniversal(text,{strict:true}).ast};
         cache.set(key,parsed);cacheBytes+=Buffer.byteLength(text);
         while(cache.size>32 || cacheBytes>MAX_GRAPH) {
           const first=cache.keys().next().value!;cacheBytes-=Buffer.byteLength(cache.get(first)!.text);cache.delete(first);

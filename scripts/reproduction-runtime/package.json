@@ -9,6 +9,11 @@
     "solc_0_5": "npm:solc@0.5.17",
     "solc_0_6": "npm:solc@0.6.12",
     "solc_0_7": "npm:solc@0.7.6",
-    "solc_0_8_4": "npm:solc@0.8.4"
+    "solc_0_8_4": "npm:solc@0.8.4",
+    "solc_0_4_18": "npm:solc@0.4.18",
+    "solc_0_4": "npm:solc@0.4.26",
+    "solc_0_8_19": "npm:solc@0.8.19",
+    "solc_0_8_20": "npm:solc@0.8.20",
+    "solc_0_8_24": "npm:solc@0.8.24"
   }
 }

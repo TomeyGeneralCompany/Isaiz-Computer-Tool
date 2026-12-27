@@ -40,13 +40,46 @@ import {
   runFoundrySolidityTest,
 } from "./adapters/foundry-adapter";
 import {
+  isAderynAvailable,
+  runAderynSolidityAnalysis,
+} from "./adapters/aderyn-adapter";
+import {
+  isHalmosAvailable,
+  runHalmosSymbolicTest,
+} from "./adapters/halmos-adapter";
+import {
+  isEchidnaAvailable,
+  isMedusaAvailable,
+  runEchidnaFuzz,
+  runMedusaFuzz,
+} from "./adapters/echidna-medusa-adapter";
+import {
+  isSolhintAvailable,
+  runSolhintSecurityLint,
+} from "./adapters/solhint-adapter";
+import {
+  isSolidityValidationToolsAvailable,
+  inspectSoliditySourceWithValidationTools,
+} from "./adapters/solidity-validation-adapter";
+import {
   isIsolatedJsSandboxAvailable,
   runFastCheckJsProbe,
   type FastCheckSecurityProperty,
   type IsolatedJsBatchEvaluator,
 } from "./adapters/fastcheck-adapter";
 
-export type EscalationAdapterName = "z3" | "joern" | "mythril" | "foundry" | "fast-check";
+export type EscalationAdapterName =
+  | "z3"
+  | "joern"
+  | "mythril"
+  | "foundry"
+  | "aderyn"
+  | "halmos"
+  | "echidna"
+  | "medusa"
+  | "solhint"
+  | "solidity-validation-tools"
+  | "fast-check";
 
 export interface EscalationStepRecord {
   adapter: EscalationAdapterName;
@@ -94,15 +127,10 @@ export interface SpecializedEscalationHooks {
     facts: ProgramFact[];
     error?: string;
   };
-  runFoundry?: (input: {
-    file: string;
-    contractSource: string;
-    lead: LeadAnalysisInput;
-  }) => {
-    status: "completed" | "unavailable" | "error";
-    facts: ProgramFact[];
-    error?: string;
-  };
+  runFoundry?: (input: { file: string; contractSource: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
+  runAderyn?: (input: { file: string; contractSource: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
+  runHalmos?: (input: { file: string; contractSource: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
+  runSolhint?: (input: { file: string; contractSource: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
   isolatedJsEvaluator?: IsolatedJsBatchEvaluator;
 }
 
@@ -359,24 +387,36 @@ function chooseJsFastCheckProperty(
   return "no_raw_html_reflection";
 }
 
+function matchProbePragma(sourceCode: string): string {
+  const m = /\bpragma\s+solidity\s+([^;]+);/i.exec(sourceCode);
+  const p = m ? m[1].trim() : "";
+  if (/\b0\.4\./.test(p)) return "pragma solidity >=0.4.18 <0.9.0;";
+  if (/\b0\.5\./.test(p)) return "pragma solidity >=0.5.0 <0.9.0;";
+  return "pragma solidity >=0.6.0 <0.9.0;";
+}
+
 function buildSynthesizedFoundryProbe(
   sourceCode: string,
   file: string,
   selector: string,
-): { contractFileName: string; testContractSource: string } | null {
+): { contractFileName: string; testContractSource: string; kind: string } | null {
   const contractMatch = /\bcontract\s+([A-Za-z_][A-Za-z0-9_]*)\b/.exec(sourceCode);
   if (!contractMatch) return null;
   const contractName = contractMatch[1];
   const fnName = shortSymbolName(selector);
-  // Look for a single-address setter with a corresponding getter (e.g., setOperator(address) / operator())
-  const setterRe = new RegExp(`\\bfunction\\s+${fnName}\\s*\\(\\s*address\\s+[A-Za-z_][A-Za-z0-9_]*\\s*\\)`);
-  if (!setterRe.test(sourceCode)) return null;
-  const roleMatch = /\baddress\s+public\s+(owner|admin|administrator|operator|manager|guardian|controller|authority)\b/.exec(sourceCode);
-  if (!roleMatch) return null;
-  const roleGetter = roleMatch[1];
   const contractFileName = file.split("/").pop() || `${contractName}.sol`;
-  const testContractSource = `// SPDX-License-Identifier: MIT
-pragma solidity >=0.6.0 <0.9.0;
+  const pragmaLine = matchProbePragma(sourceCode);
+  if (/\bconstructor\s*\(\s*[^)\s]+/.test(sourceCode)) return null;
+
+  const setterRe = new RegExp(`\\bfunction\\s+${fnName}\\s*\\(\\s*address\\s+[A-Za-z_][A-Za-z0-9_]*\\s*\\)`);
+  const roleMatch = /\baddress\s+public\s+(owner|admin|administrator|operator|manager|guardian|controller|authority|implementation)\b/.exec(sourceCode);
+  if (setterRe.test(sourceCode) && roleMatch) {
+    const roleGetter = roleMatch[1];
+    return {
+      contractFileName,
+      kind: "role_access_control",
+      testContractSource: `// SPDX-License-Identifier: MIT
+${pragmaLine}
 
 import "../src/${contractFileName}";
 import "./Vm.sol";
@@ -384,23 +424,111 @@ import "./Vm.sol";
 contract LotusClosedLoopFoundryTest {
     Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
     ${contractName} target;
-
-    function setUp() public {
-        target = new ${contractName}();
-    }
-
-    function testFuzz_UnauthorizedCallerCannotMutateRole(address attacker, address newRole) public {
-        vm.assume(attacker != address(this) && attacker != address(0));
+    function setUp() public { target = new ${contractName}(); }
+    function testFuzz_UnauthorizedCallerCannotMutateRole(address nonAdmin, address newRole) public {
+        vm.assume(nonAdmin != address(this) && nonAdmin != address(0));
         vm.assume(newRole != address(this) && newRole != address(0));
         address beforeRole = target.${roleGetter}();
-        vm.prank(attacker);
+        vm.prank(nonAdmin);
         try target.${fnName}(newRole) {
             require(target.${roleGetter}() == beforeRole, "UNAUTHORIZED_ROLE_MUTATION");
         } catch {}
     }
 }
-`;
-  return { contractFileName, testContractSource };
+`,
+    };
+  }
+
+  if (/^initialize$/i.test(fnName)) {
+    const zeroInit = /\bfunction\s+initialize\s*\(\s*\)/.test(sourceCode);
+    const addrInit = /\bfunction\s+initialize\s*\(\s*address\s+[A-Za-z_][A-Za-z0-9_]*\s*\)/.test(sourceCode);
+    if (zeroInit || addrInit) {
+      const firstCall = zeroInit ? "target.initialize();" : "target.initialize(address(this));";
+      const secondCall = zeroInit ? "target.initialize()" : "target.initialize(nonAdmin)";
+      return {
+        contractFileName,
+        kind: "reinitialization_guard",
+        testContractSource: `// SPDX-License-Identifier: MIT
+${pragmaLine}
+
+import "../src/${contractFileName}";
+import "./Vm.sol";
+
+contract LotusClosedLoopFoundryTest {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    ${contractName} target;
+    function setUp() public { target = new ${contractName}(); ${firstCall} }
+    function testFuzz_CannotReinitialize(address nonAdmin) public {
+        vm.assume(nonAdmin != address(this) && nonAdmin != address(0));
+        vm.prank(nonAdmin);
+        try ${secondCall} { revert("REINITIALIZATION_ALLOWED"); } catch {}
+    }
+}
+`,
+      };
+    }
+  }
+
+  if (/^(?:withdraw|withdrawAll|sweep|emergencyWithdraw|drain)$/i.test(fnName)) {
+    const zeroArg = new RegExp(`\\bfunction\\s+${fnName}\\s*\\(\\s*\\)`).test(sourceCode);
+    const uintArg = new RegExp(`\\bfunction\\s+${fnName}\\s*\\(\\s*uint(?:256)?\\s+[A-Za-z_][A-Za-z0-9_]*\\s*\\)`).test(sourceCode);
+    if (zeroArg || uintArg) {
+      const callExpr = zeroArg ? `target.${fnName}()` : `target.${fnName}(1 ether)`;
+      return {
+        contractFileName,
+        kind: "eth_withdrawal_guard",
+        testContractSource: `// SPDX-License-Identifier: MIT
+${pragmaLine}
+
+import "../src/${contractFileName}";
+import "./Vm.sol";
+
+contract LotusClosedLoopFoundryTest {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    ${contractName} target;
+    function setUp() public { target = new ${contractName}(); vm.deal(address(target), 10 ether); }
+    function testFuzz_UnauthorizedCallerCannotWithdrawEth(address nonDepositor) public {
+        vm.assume(nonDepositor != address(this) && nonDepositor != address(0));
+        uint256 beforeBal = address(target).balance;
+        vm.prank(nonDepositor);
+        try ${callExpr} { require(address(target).balance >= beforeBal, "UNAUTHORIZED_ETH_WITHDRAWAL"); } catch {}
+    }
+}
+`,
+      };
+    }
+  }
+
+  if (/^mint$/i.test(fnName)) {
+    const mintTwo = /\bfunction\s+mint\s*\(\s*address\s+[A-Za-z_][A-Za-z0-9_]*\s*,\s*uint(?:256)?\s+[A-Za-z_][A-Za-z0-9_]*\s*\)/.test(sourceCode);
+    const hasSupply = /\btotalSupply\s*\(\s*\)|\buint(?:256)?\s+public\s+totalSupply\b/.test(sourceCode);
+    if (mintTwo && hasSupply) {
+      return {
+        contractFileName,
+        kind: "mint_access_control",
+        testContractSource: `// SPDX-License-Identifier: MIT
+${pragmaLine}
+
+import "../src/${contractFileName}";
+import "./Vm.sol";
+
+contract LotusClosedLoopFoundryTest {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    ${contractName} target;
+    function setUp() public { target = new ${contractName}(); }
+    function testFuzz_UnauthorizedCallerCannotMint(address nonMinter, uint96 amount) public {
+        vm.assume(nonMinter != address(this) && nonMinter != address(0));
+        vm.assume(amount > 0);
+        uint256 beforeSupply = target.totalSupply();
+        vm.prank(nonMinter);
+        try target.mint(nonMinter, amount) { require(target.totalSupply() == beforeSupply, "UNAUTHORIZED_MINT"); } catch {}
+    }
+}
+`,
+      };
+    }
+  }
+  return null;
 }
 
 /**
@@ -456,7 +584,7 @@ export function runPreparedFinancialFoundryProperty(
     reason:"tool_unavailable",status:"unavailable",factsAdded:0,edgesAdded:0,elapsedMs:0},
     facts:[]};
   const basename=snapshot.path.split("/").pop()||"Source.sol";
-  const source="// SPDX-License-Identifier: MIT\npragma solidity >=0.6.0 <0.9.0;\n"+
+  const source="// SPDX-License-Identifier: MIT\n"+matchProbePragma(snapshot.content)+"\n"+
     'import "../src/'+basename+'";\n'+
     "contract LotusPreparedFinancialProperty {\n"+
     contractName+" target;\n"+
@@ -831,6 +959,7 @@ export function runClosedLoopLeadAnalysis(input: ClosedLoopLeadInput): ClosedLoo
         : runMythrilSymbolicAnalysis({
             file: input.lead.path,
             contractSource: targetSource.content,
+            allSources: input.sources,
             executionTimeoutSec: 15,
             maxDepth: 12,
             timeoutMs: 30_000,
@@ -996,6 +1125,124 @@ export function runClosedLoopLeadAnalysis(input: ClosedLoopLeadInput): ClosedLoo
           elapsedMs: 0,
           detail: "No source-grounded Foundry probe template matched this Solidity lead.",
         });
+      }
+    }
+  }
+
+  // 6. Solidity Validation Tools (solc-typed-ast + @openzeppelin/upgrades-core)
+  if (!provedUnsat && language === "solidity" && targetSource && isSolidityValidationToolsAvailable()) {
+    const t0 = Date.now();
+    const valRes = inspectSoliditySourceWithValidationTools({
+      filePath: input.lead.path,
+      sourceContent: targetSource.content,
+      allSources: input.sources,
+    });
+    const valFacts: ProgramFact[] = [];
+    for (const rep of valRes.upgradeSafetyReports || []) {
+      if (!rep.ok) {
+        valFacts.push({
+          id: `oz-upgrade-${input.lead.path}-${rep.contract}`,
+          kind: "static_finding",
+          language: "solidity",
+          file: input.lead.path,
+          line: 1,
+          symbol: rep.contract,
+          severity: "high",
+          adapter: "solidity-validation-tools",
+          detail: `[openzeppelin-upgrades-core] Upgrade safety violation in ${rep.contract}: ${rep.explanation}`,
+          metadata: { contract: rep.contract, compilerVersion: valRes.compilerVersion },
+        });
+      }
+    }
+    if (valFacts.length > 0) {
+      addedFacts.push(...valFacts);
+      escalatedAdapters.push("solidity-validation-tools");
+    }
+    steps.push({
+      adapter: "solidity-validation-tools",
+      attempted: true,
+      reason: "Compiler-backed typed AST & OpenZeppelin upgrade-safety check",
+      status: valRes.compiled ? "executed" : "skipped",
+      factsAdded: valFacts.length,
+      edgesAdded: 0,
+      elapsedMs: Date.now() - t0,
+      detail: valRes.error,
+    });
+  }
+
+  // 7. Cyfrin Aderyn Rust AST static analysis
+  if (!provedUnsat && language === "solidity" && targetSource && (needsDeeper || Boolean(input.hooks?.runAderyn)) && (input.hooks?.runAderyn || isAderynAvailable())) {
+    const t0 = Date.now();
+    const adRes = input.hooks?.runAderyn
+      ? input.hooks.runAderyn({ file: input.lead.path, contractSource: targetSource.content, lead: input.lead })
+      : runAderynSolidityAnalysis({ file: input.lead.path, source: targetSource.content, allSources: input.sources, timeoutMs: 45_000 });
+    if (adRes.status === "completed") {
+      const relevant = adRes.facts.filter((f) => f.severity === "high" || f.severity === "medium");
+      addedFacts.push(...relevant);
+      if (relevant.length > 0) escalatedAdapters.push("aderyn");
+      steps.push({ adapter: "aderyn", attempted: true, reason: "Cyfrin Aderyn Rust Solidity AST detector pass", status: "executed", factsAdded: relevant.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
+    }
+  }
+
+  // 8. Solhint security linting
+  if (!provedUnsat && language === "solidity" && targetSource && (needsDeeper || Boolean(input.hooks?.runSolhint)) && (input.hooks?.runSolhint || isSolhintAvailable())) {
+    const t0 = Date.now();
+    const shRes = input.hooks?.runSolhint
+      ? input.hooks.runSolhint({ file: input.lead.path, contractSource: targetSource.content, lead: input.lead })
+      : runSolhintSecurityLint({ file: input.lead.path, source: targetSource.content, timeoutMs: 15_000 });
+    if (shRes.status === "completed") {
+      addedFacts.push(...shRes.facts);
+      if (shRes.facts.length > 0) escalatedAdapters.push("solhint");
+      steps.push({ adapter: "solhint", attempted: true, reason: "Solhint security linting pass", status: "executed", factsAdded: shRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
+    }
+  }
+
+  // 9. a16z Halmos symbolic EVM verification
+  if (!provedUnsat && language === "solidity" && targetSource && (needsDeeper || Boolean(input.hooks?.runHalmos)) && (input.hooks?.runHalmos || isHalmosAvailable())) {
+    const t0 = Date.now();
+    if (input.hooks?.runHalmos) {
+      const hRes = input.hooks.runHalmos({ file: input.lead.path, contractSource: targetSource.content, lead: input.lead });
+      if (hRes.status === "completed") {
+        addedFacts.push(...hRes.facts);
+        if (hRes.facts.length > 0) escalatedAdapters.push("halmos");
+        steps.push({ adapter: "halmos", attempted: true, reason: "Halmos symbolic EVM verification", status: "executed", factsAdded: hRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
+      }
+    } else {
+      const synth = buildSynthesizedFoundryProbe(targetSource.content, input.lead.path, input.lead.selector);
+      if (synth) {
+        const hRes = runHalmosSymbolicTest({
+          file: input.lead.path,
+          contractSource: targetSource.content,
+          testContractSource: synth.testContractSource.replace(/function testFuzz_/g, "function check_"),
+          allSources: input.sources,
+          timeoutMs: 45_000,
+        });
+        if (hRes.status === "completed") {
+          addedFacts.push(...hRes.facts);
+          if (hRes.facts.length > 0) escalatedAdapters.push("halmos");
+          steps.push({ adapter: "halmos", attempted: true, reason: `Halmos symbolic proof (${synth.kind})`, status: "executed", factsAdded: hRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
+        }
+      }
+    }
+  }
+
+  // 10. Echidna / Medusa stateful property fuzzing
+  if (!provedUnsat && language === "solidity" && targetSource && needsDeeper && /\bfunction\s+(?:echidna_|fuzz_|invariant_)/.test(targetSource.content)) {
+    if (isMedusaAvailable()) {
+      const t0 = Date.now();
+      const mRes = runMedusaFuzz({ file: input.lead.path, source: targetSource.content, allSources: input.sources, testLimit: 1000, timeoutMs: 45_000 });
+      if (mRes.status === "completed") {
+        addedFacts.push(...mRes.facts);
+        if (mRes.facts.length > 0) escalatedAdapters.push("medusa");
+        steps.push({ adapter: "medusa", attempted: true, reason: "Crytic Medusa stateful property fuzzing", status: "executed", factsAdded: mRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
+      }
+    } else if (isEchidnaAvailable()) {
+      const t0 = Date.now();
+      const eRes = runEchidnaFuzz({ file: input.lead.path, source: targetSource.content, allSources: input.sources, testLimit: 1000, timeoutMs: 45_000 });
+      if (eRes.status === "completed") {
+        addedFacts.push(...eRes.facts);
+        if (eRes.facts.length > 0) escalatedAdapters.push("echidna");
+        steps.push({ adapter: "echidna", attempted: true, reason: "Trail of Bits Echidna stateful property fuzzing", status: "executed", factsAdded: eRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
       }
     }
   }

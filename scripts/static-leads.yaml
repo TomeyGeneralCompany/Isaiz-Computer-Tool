@@ -16,7 +16,7 @@ rules:
     pattern: return "<p>" + $VALUE + "</p>";
   - id: solidity-tx-origin-auth
     languages: [solidity]
-    severity: WARNING
+    severity: ERROR
     message: Inspect tx.origin authorization checks for phishing or intermediary caller bypass.
     pattern-either:
       - pattern: tx.origin == $ADDR
@@ -25,25 +25,30 @@ rules:
       - pattern: $ADDR != tx.origin
   - id: solidity-delegatecall
     languages: [solidity]
-    severity: WARNING
+    severity: ERROR
     message: Inspect delegatecall target, calldata validation and storage layout alignment.
     pattern: $TARGET.delegatecall(...)
+  - id: solidity-callcode-deprecated
+    languages: [solidity]
+    severity: ERROR
+    message: Deprecated callcode() executes external bytecode in the caller's storage context.
+    pattern: $TARGET.callcode(...)
   - id: solidity-selfdestruct
     languages: [solidity]
-    severity: WARNING
-    message: Inspect access control and irreversible state impact around selfdestruct.
+    severity: ERROR
+    message: Inspect access control and irreversible state impact around selfdestruct/suicide.
     pattern-either:
       - pattern: selfdestruct($ADDR)
       - pattern: suicide($ADDR)
   - id: solidity-abi-encode-packed-hash
     languages: [solidity]
-    severity: INFO
-    message: Inspect abi.encodePacked hash preimages with dynamic types for collision risks.
+    severity: WARNING
+    message: Inspect abi.encodePacked hash preimages with dynamic types for hash collision risks.
     pattern: keccak256(abi.encodePacked(...))
   - id: solidity-ecrecover-malleability
     languages: [solidity]
-    severity: INFO
-    message: Inspect ecrecover usage for zero-address signer return and signature malleability checks.
+    severity: WARNING
+    message: Inspect ecrecover usage for zero-address signer return, replay nonces, chainId, and s-value malleability.
     pattern: ecrecover($HASH, $V, $R, $S)
   - id: solidity-unchecked-lowlevel-call
     languages: [solidity]
@@ -52,6 +57,7 @@ rules:
     pattern-either:
       - pattern: $TARGET.call(...)
       - pattern: $TARGET.call{...}(...)
+      - pattern: $TARGET.call.value(...)
   - id: solidity-eth-transfer
     languages: [solidity]
     severity: WARNING
@@ -61,7 +67,7 @@ rules:
       - pattern: $TARGET.send($AMT)
   - id: solidity-msg-value-loop
     languages: [solidity]
-    severity: WARNING
+    severity: ERROR
     message: Inspect msg.value reads inside loops for double-spend or accounting inflation risks.
     patterns:
       - pattern-inside: |
@@ -71,7 +77,7 @@ rules:
       - pattern: msg.value
   - id: solidity-unguarded-initializer
     languages: [solidity]
-    severity: WARNING
+    severity: ERROR
     message: Inspect initialize/init functions for missing initializer modifier or caller restrictions.
     patterns:
       - pattern-either:
@@ -84,3 +90,82 @@ rules:
                 ...
               }
       - pattern-not-regex: '(?s)^function\s+initialize\s*\([^)]*\)[^{]*\b(?:initializer|reinitializer|onlyOwner|onlyRole|onlyAdmin|onlyGovernance)\b'
+  - id: solidity-spot-price-oracle
+    languages: [solidity]
+    severity: WARNING
+    message: Inspect AMM spot reserve or slot0 reads for flash-loan price manipulation risks.
+    pattern-either:
+      - pattern: $PAIR.getReserves()
+      - pattern: $POOL.slot0()
+  - id: solidity-weak-randomness
+    languages: [solidity]
+    severity: WARNING
+    message: Predictable block attributes used in hash/randomness calculation can be manipulated by validators.
+    pattern-either:
+      - pattern: keccak256(..., block.timestamp, ...)
+      - pattern: keccak256(..., block.difficulty, ...)
+      - pattern: keccak256(..., block.prevrandao, ...)
+      - pattern: keccak256(..., blockhash(...), ...)
+  - id: solidity-unchecked-erc20-transfer
+    languages: [solidity]
+    severity: WARNING
+    message: ERC-20 transfer/transferFrom return value should be checked or wrapped with SafeERC20.
+    pattern-either:
+      - pattern: |
+          $TOKEN.transfer($TO, $AMT);
+      - pattern: |
+          $TOKEN.transferFrom($FROM, $TO, $AMT);
+  - id: solidity-inline-assembly
+    languages: [solidity]
+    severity: INFO
+    message: Inspect inline Yul assembly block for raw sstore, tstore, delegatecall, or memory-safety bugs.
+    pattern: |
+      assembly {
+        ...
+      }
+  - id: solidity-unchecked-arithmetic-block
+    languages: [solidity]
+    severity: INFO
+    message: Inspect unchecked arithmetic block for overflow/underflow safety invariants.
+    pattern: |
+      unchecked {
+        ...
+      }
+  - id: solidity-create2-redeploy
+    languages: [solidity]
+    severity: WARNING
+    message: Inspect CREATE2 deployment salt and metamorphic redeployment / front-running risks.
+    pattern: new $CONTRACT{salt: $SALT}(...)
+  - id: solidity-chainlink-stale-price
+    languages: [solidity]
+    severity: WARNING
+    message: Inspect Chainlink latestRoundData() for missing staleness, round completeness, and non-positive price checks.
+    pattern: $FEED.latestRoundData()
+  - id: solidity-divide-before-multiply
+    languages: [solidity]
+    severity: WARNING
+    message: Integer division before multiplication can cause precision truncation to zero.
+    pattern: ($A / $B) * $C
+  - id: solidity-arbitrary-upgrade-target
+    languages: [solidity]
+    severity: ERROR
+    message: Inspect proxy upgradeTo / upgradeToAndCall authorization and UUPS _authorizeUpgrade guards.
+    pattern-either:
+      - pattern: |
+          function upgradeTo(...) external {
+            ...
+          }
+      - pattern: |
+          function _authorizeUpgrade(...) internal {
+            ...
+          }
+  - id: solidity-legacy-throw
+    languages: [solidity]
+    severity: INFO
+    message: Legacy pre-0.5 Solidity throw consumes all remaining gas; inspect legacy compiler semantics.
+    pattern: throw;
+  - id: solidity-erc20-approve-nonzero
+    languages: [solidity]
+    severity: INFO
+    message: Inspect ERC-20 approve() calls for allowance front-running or non-standard USDT zero-reset revert behavior.
+    pattern: $TOKEN.approve($SPENDER, $AMT);

@@ -9,7 +9,12 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { parse as parseSolidity } from "@solidity-parser/parser";
+import { parseSolidityUniversal } from "./adapters/solidity-universal-parser";
+import { evmBytecodeFactsAdapter } from "./adapters/evm-bytecode-analyzer";
+import { isAderynAvailable } from "./adapters/aderyn-adapter";
+import { isHalmosAvailable } from "./adapters/halmos-adapter";
+import { isEchidnaAvailable, isMedusaAvailable } from "./adapters/echidna-medusa-adapter";
+import { isSolhintAvailable } from "./adapters/solhint-adapter";
 import { babelAstFactsAdapter } from "./adapters/babel-adapter";
 import { libCstFactsAdapter, isLibCstAvailable } from "./adapters/libcst-adapter";
 import { treeSitterFactsAdapter, isTreeSitterAvailable } from "./adapters/treesitter-adapter";
@@ -173,6 +178,12 @@ export const EXTERNAL_ADAPTER_CATALOG: readonly ExternalToolAdapterSpec[] = [
   { id: "mythril", name: "Mythril", role: "EVM bytecode symbolic execution", license: "MIT", languages: ["solidity"], status: "integrated", probeCommand: ["myth", "version"] },
   { id: "joern", name: "Joern", role: "Code property graphs & interprocedural taint", license: "Apache-2.0", languages: ["javascript", "python", "java"], status: "integrated", probeCommand: ["joern-parse", "--help"] },
   { id: "solidity-validation-tools", name: "Solidity Validation Tools (solc-typed-ast, solidity-ast, upgrades-core, eth-scribble)", role: "Compiler-backed typed AST overload disambiguation, upgrade storage safety & Scribble instrumentation", license: "MIT/Apache-2.0", languages: ["solidity"], status: "integrated" },
+  { id: "evm-bytecode-analyzer", name: "Built-In EVM Bytecode, Storage Layout & Multi-Era Solidity Analyzer", role: "Always-on 0.1.x-0.8.30+ EVM disassembly, selector clash, storage-slot, Yul assembly & DeFi vulnerability analysis", license: "MIT", languages: ["solidity"], status: "integrated" },
+  { id: "aderyn", name: "Cyfrin Aderyn", role: "Rust Solidity AST static analyzer (compilation-independent)", license: "GPL-3.0", languages: ["solidity"], status: "integrated", probeCommand: ["aderyn", "--version"] },
+  { id: "halmos", name: "a16z Halmos", role: "Symbolic EVM test verification over Foundry/check_* tests", license: "AGPL-3.0", languages: ["solidity"], status: "integrated", probeCommand: ["halmos", "--version"] },
+  { id: "echidna", name: "Trail of Bits Echidna", role: "Stateful EVM property-based fuzzer", license: "AGPL-3.0", languages: ["solidity"], status: "integrated", probeCommand: ["echidna", "--version"] },
+  { id: "medusa", name: "Crytic Medusa", role: "Parallel coverage-guided stateful EVM fuzzer", license: "AGPL-3.0", languages: ["solidity"], status: "integrated", probeCommand: ["medusa", "--version"] },
+  { id: "solhint", name: "Solhint", role: "Solidity security linter across all eras", license: "MIT", languages: ["solidity"], status: "integrated", probeCommand: ["solhint", "--version"] },
 ];
 
 export interface AdapterAvailability {
@@ -197,6 +208,18 @@ export function detectAvailableAdapters(): AdapterAvailability[] {
       availableOnHost = isJoernAvailable();
     } else if (spec.id === "solidity-validation-tools") {
       availableOnHost = isSolidityValidationToolsAvailable();
+    } else if (spec.id === "evm-bytecode-analyzer") {
+      availableOnHost = true;
+    } else if (spec.id === "aderyn") {
+      availableOnHost = isAderynAvailable();
+    } else if (spec.id === "halmos") {
+      availableOnHost = isHalmosAvailable();
+    } else if (spec.id === "echidna") {
+      availableOnHost = isEchidnaAvailable();
+    } else if (spec.id === "medusa") {
+      availableOnHost = isMedusaAvailable();
+    } else if (spec.id === "solhint") {
+      availableOnHost = isSolhintAvailable();
     } else if (spec.probeCommand) {
       const root = process.env.PROJECT_ROOT || process.cwd();
       let cmd = spec.probeCommand[0];
@@ -288,7 +311,7 @@ export const solidityAstFactsAdapter: ProgramFactsAdapter = {
     for(const src of input.sources){
       if(detectLanguage(src.path)!=="solidity")continue;
       try{
-        const parsed:any=parseSolidity(src.content,{loc:true,range:true,tolerant:true});
+        const parsed:any=parseSolidityUniversal(src.content).ast;
         sourceTypeNodes.push(...(parsed.children||[]));
       }catch{/* An unrelated unparseable source cannot supply a type witness. */}
     }
@@ -399,7 +422,7 @@ export const solidityAstFactsAdapter: ProgramFactsAdapter = {
       if (detectLanguage(src.path) !== "solidity") continue;
       let ast: any;
       try {
-        ast = parseSolidity(src.content, { loc: true, range: true, tolerant: true });
+        ast = parseSolidityUniversal(src.content).ast;
       } catch {
         continue;
       }
@@ -1260,6 +1283,7 @@ export const staticLeadsFactsAdapter: ProgramFactsAdapter = {
 
 export const DEFAULT_FACTS_ADAPTERS: readonly ProgramFactsAdapter[] = [
   solidityAstFactsAdapter,
+  evmBytecodeFactsAdapter,
   babelAstFactsAdapter,
   javascriptStructuralFactsAdapter,
   pythonStructuralFactsAdapter,
@@ -1277,6 +1301,7 @@ export function createHostFactsAdapters(forceRefresh = false): readonly ProgramF
   if (!forceRefresh && cachedHostAdapters) return cachedHostAdapters;
   const list: ProgramFactsAdapter[] = [
     solidityAstFactsAdapter,
+    evmBytecodeFactsAdapter,
     babelAstFactsAdapter,
     staticLeadsFactsAdapter,
   ];

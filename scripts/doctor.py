@@ -24,6 +24,13 @@ checks["runtime_env"] = (ROOT / ".env").is_file()
 checks["database_directory"] = (ROOT / "data").is_dir()
 specialist_root = Path(os.environ.get("LOTUS_SPECIALIST_ROOT") or (Path.home() / ".lotus-tools"))
 checks["reproduction_runtime"] = (ROOT / "scripts/reproduction-runtime/node_modules").is_dir()
+checks["solidity_compilers"] = {
+    pkg: (ROOT / "scripts/reproduction-runtime/node_modules" / pkg / "package.json").is_file()
+    for pkg in (
+        "solc_0_4_18", "solc_0_4", "solc_0_5", "solc_0_6", "solc_0_7",
+        "solc_0_8_4", "solc_0_8_19", "solc_0_8_20", "solc_0_8_24", "solc",
+    )
+}
 checks["solidity_validation_tools"] = all(
     (ROOT / "scripts/solidity-validation-tools/node_modules" / pkg / "package.json").is_file()
     for pkg in ("solc-typed-ast", "solidity-ast", "@openzeppelin/upgrades-core", "eth-scribble")
@@ -37,6 +44,13 @@ checks["deterministic_specialists"] = {
     "env_sh": (specialist_root / "env.sh").is_file(),
     "python": (specialist_root / "python/bin/python3").is_file(),
     "forge": (specialist_root / "bin/forge").is_file() or bool(shutil.which("forge")),
+    "mythril": (specialist_root / "mythril/bin/myth").is_file() or bool(shutil.which("myth")),
+    "aderyn": (specialist_root / "bin/aderyn").is_file() or bool(shutil.which("aderyn")),
+    "halmos": (specialist_root / "bin/halmos").is_file() or bool(shutil.which("halmos")),
+    "echidna": (specialist_root / "bin/echidna").is_file() or bool(shutil.which("echidna")),
+    "medusa": (specialist_root / "bin/medusa").is_file() or bool(shutil.which("medusa")),
+    "solhint": (specialist_root / "bin/solhint").is_file() or (ROOT / "node_modules/.bin/solhint").is_file() or bool(shutil.which("solhint")),
+    "evm_bytecode_analyzer": True,
     "javaparser": (specialist_root / "javaparser-path.txt").is_file() or (specialist_root / "javaparser-core-3.26.3.jar").is_file(),
 }
 checks["workers"] = {

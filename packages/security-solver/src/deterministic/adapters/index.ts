@@ -27,6 +27,7 @@ export {
   isFoundryAvailable,
   parseForgeJsonOutput,
   runFoundrySolidityTest,
+  inferFoundrySolcVersion,
   type FoundryProbeRequest,
   type FoundryProbeResult,
   type FoundryTestCaseResult,
@@ -35,6 +36,7 @@ export {
   isMythrilAvailable,
   parseMythrilJsonOutput,
   runMythrilSymbolicAnalysis,
+  inferMythrilSolcVersion,
   type MythrilAnalysisRequest,
   type MythrilAnalysisResult,
 } from "./mythril-adapter";
@@ -56,3 +58,59 @@ export {
   type SolidityOverloadResolutionResult,
   type ScribbleInstrumentationResult,
 } from "./solidity-validation-adapter";
+export {
+  parseSolidityUniversal,
+  normalizeSolidityPreservingOffsets,
+  buildStructuralFallbackAst,
+  detectSolidityEra,
+  type UniversalParseMode,
+  type UniversalSolidityParseResult,
+} from "./solidity-universal-parser";
+export {
+  evmBytecodeFactsAdapter,
+  analyzeSolidityFileDeep,
+  disassembleEvmBytecode,
+  computeContractStorageLayouts,
+  type DisassembledInstruction,
+  type EvmBytecodeDisassemblyResult,
+  type StorageSlotEntry,
+  type ContractStorageLayoutReport,
+} from "./evm-bytecode-analyzer";
+export {
+  aderynBinary,
+  isAderynAvailable,
+  parseAderynJsonOutput,
+  runAderynSolidityAnalysis,
+  type AderynAnalysisRequest,
+  type AderynAnalysisResult,
+} from "./aderyn-adapter";
+export {
+  halmosBinary,
+  isHalmosAvailable,
+  parseHalmosOutput,
+  runHalmosSymbolicTest,
+  type HalmosSymbolicRequest,
+  type HalmosCheckResult,
+  type HalmosSymbolicResult,
+} from "./halmos-adapter";
+export {
+  echidnaBinary,
+  medusaBinary,
+  isEchidnaAvailable,
+  isMedusaAvailable,
+  parseEchidnaOutput,
+  parseMedusaOutput,
+  runEchidnaFuzz,
+  runMedusaFuzz,
+  type StatefulFuzzRequest,
+  type StatefulPropertyOutcome,
+  type StatefulFuzzResult,
+} from "./echidna-medusa-adapter";
+export {
+  solhintBinary,
+  isSolhintAvailable,
+  parseSolhintJsonOutput,
+  runSolhintSecurityLint,
+  type SolhintLintRequest,
+  type SolhintLintResult,
+} from "./solhint-adapter";

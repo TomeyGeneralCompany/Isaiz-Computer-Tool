@@ -123,32 +123,28 @@ function selectPinnedSolc(
   sourceContent: string,
   toolsDir: string,
   projectRoot?: string,
-): { solc: any; version: string } | null {
-  const pragmaMatch = /pragma\s+solidity\s+([^;]+);/i.exec(sourceContent);
-  const pragma = pragmaMatch ? pragmaMatch[1] : "";
-  const versionHints: string[] = [];
-  if (/\b0\.5\./.test(pragma)) versionHints.push("solc_0_5", "solc_0_6", "solc");
-  else if (/\b0\.6\./.test(pragma)) versionHints.push("solc_0_6", "solc_0_7", "solc");
-  else if (/\b0\.7\./.test(pragma)) versionHints.push("solc_0_7", "solc_0_8_4", "solc");
-  else if (/\b0\.8\.(?:[0-4])\b/.test(pragma)) versionHints.push("solc_0_8_4", "solc");
-  else versionHints.push("solc", "solc_0_8_4", "solc_0_7", "solc_0_6", "solc_0_5");
-
+): { solc: any; version: string; compileSafe?: (solcMod: any, input: any, cb: any) => string } | null {
   const reproDir = findReproductionRuntimeDir(projectRoot);
-  if (reproDir && existsSync(join(reproDir, "node_modules"))) {
-    const reproRequire = createRequire(join(reproDir, "package.json"));
-    for (const pkg of versionHints) {
-      try {
-        const mod = reproRequire(pkg);
-        if (mod && typeof mod.compile === "function") {
-          const ver = typeof mod.version === "function" ? String(mod.version()).split("+")[0] : "0.8.4";
-          return { solc: mod, version: ver };
-        }
-      } catch {
-        // try next pinned compiler
+  if (reproDir && existsSync(join(reproDir, "solidity-version-resolver.cjs"))) {
+    try {
+      const reproRequire = createRequire(join(reproDir, "package.json"));
+      const resolver = reproRequire(join(reproDir, "solidity-version-resolver.cjs"));
+      const resolved = resolver.resolveSolcModule(sourceContent, [
+        reproDir,
+        join(reproDir, "node_modules"),
+        join(toolsDir, "node_modules"),
+      ]);
+      if (resolved?.solc) {
+        const ver =
+          typeof resolved.solc.version === "function"
+            ? String(resolved.solc.version()).split("+")[0]
+            : resolved.version || "0.8.30";
+        return { solc: resolved.solc, version: ver, compileSafe: resolver.compileStandardSafe };
       }
+    } catch {
+      // fall through
     }
   }
-
   try {
     const toolsRequire = createRequire(join(toolsDir, "package.json"));
     const mod = toolsRequire("solc");
@@ -156,9 +152,7 @@ function selectPinnedSolc(
       const ver = typeof mod.version === "function" ? String(mod.version()).split("+")[0] : "0.8.4";
       return { solc: mod, version: ver };
     }
-  } catch {
-    // solc not installed in tools dir
-  }
+  } catch {}
   return null;
 }
 
@@ -196,7 +190,9 @@ function buildImportResolver(
       for (const candidate of [
         entryPrefix + clean,
         entryPrefix + "node_modules/" + clean,
+        entryPrefix + "lib/" + clean,
         entryPrefix + "contracts/" + clean,
+        entryPrefix + "src/" + clean,
       ]) {
         if (normalizedByPath.has(candidate)) {
           return record(importPath, normalizedByPath.get(candidate)!);
@@ -286,9 +282,10 @@ export function inspectSoliditySourceWithValidationTools(input: {
   const resolvedSources: Record<string, { content: string }> = {};
   let output: any;
   try {
-    const raw = selected.solc.compile(JSON.stringify(stdInput), {
-      import: buildImportResolver(normalizedEntry, allSources, resolvedSources),
-    });
+    const importCb = buildImportResolver(normalizedEntry, allSources, resolvedSources);
+    const raw = selected.compileSafe
+      ? selected.compileSafe(selected.solc, stdInput, importCb)
+      : selected.solc.compile(JSON.stringify(stdInput), { import: importCb });
     output = JSON.parse(raw);
   } catch (err) {
     const res: SolidityValidationInspectionResult = {

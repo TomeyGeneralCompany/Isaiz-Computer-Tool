@@ -119,25 +119,9 @@ function solidityImport(name) {
   missingImports.add(name);
   return {error: 'Unresolved repository/package/remapping import: ' + name};
 }
+const { resolveSolcModule } = require('./solidity-version-resolver.cjs');
 function resolveSolc(sourceText) {
-  const match = sourceText.match(/\bpragma\s+solidity\s+([^;]+);/);
-  if (!match) return { solc: require('solc'), evmVersion: 'shanghai' };
-  const pragma = match[1].trim();
-  if (/\b0\.5\./.test(pragma) || (/>=\s*0\.5\./.test(pragma) && !/>=\s*0\.[678]\./.test(pragma))) {
-    try { return { solc: require('solc_0_5'), evmVersion: 'petersburg' }; } catch {}
-  }
-  if (/\b0\.6\./.test(pragma) || (/>=\s*0\.6\./.test(pragma) && !/>=\s*0\.[78]\./.test(pragma))) {
-    try { return { solc: require('solc_0_6'), evmVersion: 'istanbul' }; } catch {}
-  }
-  if (/\b0\.7\./.test(pragma) || (/>=\s*0\.7\./.test(pragma) && !/>=\s*0\.8\./.test(pragma))) {
-    try { return { solc: require('solc_0_7'), evmVersion: 'berlin' }; } catch {}
-  }
-  // 88mph V3's actual application contracts pin pragma solidity 0.8.4.
-  // Do not try compiling an exact 0.8.4 pragma with solc 0.8.30.
-  if (/^(?:=\s*)?0\.8\.4(?:\s|$)/.test(pragma)) {
-    return { solc: require('solc_0_8_4'), evmVersion: 'berlin' };
-  }
-  return { solc: require('solc'), evmVersion: 'shanghai' };
+  return resolveSolcModule(sourceText, [__dirname, path.join(__dirname, 'node_modules'), '/runtime-node-modules']);
 }
 
 async function solidity() {

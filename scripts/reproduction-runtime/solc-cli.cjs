@@ -1,21 +1,24 @@
 #!/usr/bin/env node
 'use strict';
-
 const fs = require('node:fs');
 const path = require('node:path');
+const {
+  compileStandardSafe,
+  resolveSolcModule,
+} = require('./solidity-version-resolver.cjs');
 
-function loadSolc() {
-  const pkg = process.env.TOMEY_SOLC_PKG || 'solc';
-  const resolved = require.resolve(pkg, {
-    paths: ['/runtime-node-modules', path.join(__dirname, 'node_modules'), __dirname],
-  });
+const SEARCH_PATHS = ['/runtime-node-modules', path.join(__dirname, 'node_modules'), __dirname];
+
+function loadSolcByPkg(pkg) {
+  const resolved = require.resolve(pkg, { paths: SEARCH_PATHS });
   return require(resolved);
 }
 
-const solc = loadSolc();
 const args = process.argv.slice(2);
+const envPkg = process.env.TOMEY_SOLC_PKG || '';
 
 if (args.includes('--version') || args.includes('--ver')) {
+  const solc = loadSolcByPkg(envPkg && envPkg !== 'auto' ? envPkg : 'solc');
   process.stdout.write(`solc, the solidity compiler commandline interface\nVersion: ${solc.version()}\n`);
   process.exit(0);
 }
@@ -35,9 +38,9 @@ for (let i = 0; i < args.length; i++) {
   if (arg === '--standard-json') {
     standardJson = true;
   } else if (arg === '--combined-json' && i + 1 < args.length) {
-    combinedJsonFields = new Set(args[++i].split(',').map(s => s.trim()).filter(Boolean));
+    combinedJsonFields = new Set(args[++i].split(',').map((s) => s.trim()).filter(Boolean));
   } else if (arg.startsWith('--combined-json=')) {
-    combinedJsonFields = new Set(arg.slice('--combined-json='.length).split(',').map(s => s.trim()).filter(Boolean));
+    combinedJsonFields = new Set(arg.slice('--combined-json='.length).split(',').map((s) => s.trim()).filter(Boolean));
   } else if (arg === '--base-path' && i + 1 < args.length) {
     basePath = args[++i];
   } else if (arg.startsWith('--base-path=')) {
@@ -71,6 +74,35 @@ for (let i = 0; i < args.length; i++) {
   }
 }
 
+function discoverFoundryLibRemappings() {
+  const discovered = [];
+  for (const dir of [basePath, process.cwd(), '/repo']) {
+    const libDir = path.join(dir, 'lib');
+    try {
+      if (!fs.existsSync(libDir) || !fs.statSync(libDir).isDirectory()) continue;
+      for (const entry of fs.readdirSync(libDir)) {
+        const full = path.join(libDir, entry);
+        if (!fs.statSync(full).isDirectory()) continue;
+        const srcSub = path.join(full, 'src');
+        const contractsSub = path.join(full, 'contracts');
+        if (fs.existsSync(contractsSub) && fs.statSync(contractsSub).isDirectory()) {
+          discovered.push(`${entry}/=lib/${entry}/contracts/`);
+          if (entry === 'openzeppelin-contracts') {
+            discovered.push(`@openzeppelin/contracts/=lib/${entry}/contracts/`);
+          } else if (entry === 'openzeppelin-contracts-upgradeable') {
+            discovered.push(`@openzeppelin/contracts-upgradeable/=lib/${entry}/contracts/`);
+          }
+        } else if (fs.existsSync(srcSub) && fs.statSync(srcSub).isDirectory()) {
+          discovered.push(`${entry}/=lib/${entry}/src/`);
+        } else {
+          discovered.push(`${entry}/=lib/${entry}/`);
+        }
+      }
+    } catch {}
+  }
+  return discovered;
+}
+
 function loadRemappings(extraRemappings = []) {
   const lines = [...cliRemappings, ...extraRemappings];
   for (const dir of [basePath, process.cwd(), '/repo']) {
@@ -81,7 +113,9 @@ function loadRemappings(extraRemappings = []) {
       }
     } catch {}
   }
+  lines.push(...discoverFoundryLibRemappings());
   const pairs = [];
+  const seen = new Set();
   for (const raw of lines) {
     const trimmed = String(raw || '').trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
@@ -89,7 +123,10 @@ function loadRemappings(extraRemappings = []) {
     if (eq <= 0) continue;
     const prefix = trimmed.slice(0, eq);
     const target = trimmed.slice(eq + 1);
-    if (prefix && !prefix.includes(':')) pairs.push([prefix, target]);
+    if (prefix && !prefix.includes(':') && !seen.has(prefix)) {
+      seen.add(prefix);
+      pairs.push([prefix, target]);
+    }
   }
   pairs.sort((a, b) => b[0].length - a[0].length);
   return pairs;
@@ -139,8 +176,13 @@ function makeImportResolver(extraRemappings = []) {
 if (standardJson) {
   const raw = fs.readFileSync(0, 'utf8');
   const parsed = JSON.parse(raw);
+  const firstSrc = Object.values(parsed?.sources || {})[0]?.content || '';
+  const solc =
+    envPkg && envPkg !== 'auto'
+      ? loadSolcByPkg(envPkg)
+      : resolveSolcModule(firstSrc, SEARCH_PATHS).solc;
   const extraRemappings = Array.isArray(parsed?.settings?.remappings) ? parsed.settings.remappings : [];
-  const out = solc.compile(JSON.stringify(parsed), { import: makeImportResolver(extraRemappings) });
+  const out = compileStandardSafe(solc, parsed, makeImportResolver(extraRemappings));
   process.stdout.write(out);
   process.exit(0);
 }
@@ -151,10 +193,18 @@ if (positionalFiles.length === 0) {
 }
 
 const sources = {};
+let firstContent = '';
 for (const fileArg of positionalFiles) {
   const resolved = path.isAbsolute(fileArg) ? fileArg : path.resolve(basePath, fileArg);
-  sources[fileArg] = { content: fs.readFileSync(resolved, 'utf8') };
+  const content = fs.readFileSync(resolved, 'utf8');
+  if (!firstContent) firstContent = content;
+  sources[fileArg] = { content };
 }
+
+const solc =
+  envPkg && envPkg !== 'auto'
+    ? loadSolcByPkg(envPkg)
+    : resolveSolcModule(firstContent, SEARCH_PATHS).solc;
 
 const stdInput = {
   language: 'Solidity',
@@ -182,8 +232,8 @@ const stdInput = {
   },
 };
 
-const compiled = JSON.parse(solc.compile(JSON.stringify(stdInput), { import: makeImportResolver() }));
-const errors = (compiled.errors || []).filter(e => e.severity === 'error');
+const compiled = JSON.parse(compileStandardSafe(solc, stdInput, makeImportResolver()));
+const errors = (compiled.errors || []).filter((e) => e.severity === 'error');
 if (errors.length) {
   for (const err of errors) {
     process.stderr.write((err.formattedMessage || err.message || 'Solidity compile error') + '\n');

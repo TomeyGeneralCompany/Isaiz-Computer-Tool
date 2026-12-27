@@ -199,18 +199,82 @@ def _append_repository_dependency_mounts(command, repository, source):
             command.extend(['--ro-bind', str(dependency.resolve()), '/repo/' + name])
 
 
+SOLC_CATALOG = [
+    ('solc_0_4_18', (0, 4, 18)),
+    ('solc_0_4',    (0, 4, 26)),
+    ('solc_0_5',    (0, 5, 17)),
+    ('solc_0_6',    (0, 6, 12)),
+    ('solc_0_7',    (0, 7, 6)),
+    ('solc_0_8_4',  (0, 8, 4)),
+    ('solc_0_8_19', (0, 8, 19)),
+    ('solc_0_8_20', (0, 8, 20)),
+    ('solc_0_8_24', (0, 8, 24)),
+    ('solc',        (0, 8, 30)),
+]
+
+
+def _satisfies_clause(ver, clause):
+    c = clause.strip()
+    if not c:
+        return True
+    m = re.match(r'^\^\s*(\d+)\.(\d+)(?:\.(\d+))?$', c)
+    if m:
+        t = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+        if ver < t:
+            return False
+        return (ver[0] == 0 and ver[1] == t[1]) if t[0] == 0 else (ver[0] == t[0])
+    m = re.match(r'^~\s*(\d+)\.(\d+)(?:\.(\d+))?$', c)
+    if m:
+        t = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+        return ver[0] == t[0] and ver[1] == t[1] and ver[2] >= t[2]
+    m = re.match(r'^(>=|<=|>|<|=)\s*(\d+)\.(\d+)(?:\.(\d+))?$', c)
+    if m:
+        op = m.group(1)
+        t = (int(m.group(2)), int(m.group(3)), int(m.group(4) or 0))
+        if op == '>=': return ver >= t
+        if op == '<=': return ver <= t
+        if op == '>':  return ver > t
+        if op == '<':  return ver < t
+        return ver == t
+    m = re.match(r'^(\d+)\.(\d+)\.(\d+)$', c)
+    if m:
+        return ver == (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return True
+
+
+def _satisfies_pragma(ver, pragma):
+    branches = [b.strip() for b in pragma.split('||') if b.strip()]
+    if not branches:
+        return True
+    for branch in branches:
+        tokens = re.findall(r'(?:>=|<=|>|<|\^|~|=)?\s*\d+\.\d+(?:\.\d+)?', branch)
+        if tokens and all(_satisfies_clause(ver, tok) for tok in tokens):
+            return True
+    return False
+
+
 def detect_solc_pkg(source_text):
-    """Return pinned reproduction-runtime solc package matching pragma."""
+    """Return pinned reproduction-runtime solc package matching pragma (0.1.x - 0.8.30+)."""
     match = re.search(r'\bpragma\s+solidity\s+([^;]+);', source_text)
     pragma = match.group(1).strip() if match else ''
-    if re.search(r'\b0\.5\.', pragma) or (re.search(r'>=\s*0\.5\.', pragma) and not re.search(r'>=\s*0\.[678]\.', pragma)):
-        return 'solc_0_5'
-    if re.search(r'\b0\.6\.', pragma) or (re.search(r'>=\s*0\.6\.', pragma) and not re.search(r'>=\s*0\.[78]\.', pragma)):
-        return 'solc_0_6'
-    if re.search(r'\b0\.7\.', pragma) or (re.search(r'>=\s*0\.7\.', pragma) and not re.search(r'>=\s*0\.8\.', pragma)):
-        return 'solc_0_7'
-    if re.search(r'(?:^|=\s*|\^\s*)0\.8\.[0-4]\b', pragma) or re.search(r'<\s*0\.8\.[5-9]\b', pragma):
-        return 'solc_0_8_4'
+    if not pragma:
+        if re.search(r'\b(?:throw\s*;|suicide\s*\(|sha3\s*\(|constant\s+returns\b)', source_text):
+            return 'solc_0_4'
+        return 'solc'
+    matching = [pkg for pkg, ver in SOLC_CATALOG if _satisfies_pragma(ver, pragma)]
+    if matching:
+        return matching[-1]
+    first = re.search(r'(\d+)\.(\d+)(?:\.(\d+))?', pragma)
+    if first:
+        maj, minor, patch = int(first.group(1)), int(first.group(2)), int(first.group(3) or 0)
+        if maj == 0 and minor <= 3:
+            return 'solc_0_4_18'
+        same_minor = [(pkg, ver) for pkg, ver in SOLC_CATALOG if ver[0] == maj and ver[1] == minor]
+        if same_minor:
+            for pkg, ver in same_minor:
+                if ver[2] >= patch:
+                    return pkg
+            return same_minor[-1][0]
     return 'solc'
 
 
@@ -447,8 +511,43 @@ def analyze(repository, engine, target=None, targets=None):
             solc_path = str(native_0_8_30) if use_native else '/solc-wrapper/solc'
             env_args = ['--setenv', 'TOMEY_SOLC_PKG', pkg] if not use_native else []
             solc_extra_args = []
-            if use_native and (repository / 'node_modules').is_dir():
-                solc_extra_args = ['--solc-args', '--base-path /repo --include-path /repo/node_modules --allow-paths /repo,/repo/node_modules']
+            if use_native:
+                include_flags = ['--base-path', '/repo']
+                allow_paths = ['/repo']
+                if (repository / 'node_modules').is_dir():
+                    include_flags += ['--include-path', '/repo/node_modules']
+                    allow_paths.append('/repo/node_modules')
+                if (repository / 'lib').is_dir():
+                    include_flags += ['--include-path', '/repo/lib']
+                    allow_paths.append('/repo/lib')
+                include_flags += ['--allow-paths', ','.join(allow_paths)]
+                solc_extra_args = ['--solc-args', ' '.join(include_flags)]
+                remap_list = []
+                remap_file = source / 'remappings.txt'
+                if remap_file.is_file():
+                    for line in remap_file.read_text(errors='replace').splitlines():
+                        line = line.strip()
+                        if line and not line.startswith('#') and '=' in line:
+                            prefix, tgt = line.split('=', 1)
+                            tgt_clean = tgt.lstrip('./')
+                            remap_list.append(f'{prefix}=/repo/{tgt_clean}')
+                if (repository / 'lib').is_dir() and not remap_list:
+                    try:
+                        for child in sorted((repository / 'lib').iterdir()):
+                            if not child.is_dir():
+                                continue
+                            if (child / 'contracts').is_dir():
+                                remap_list.append(f'{child.name}/=/repo/lib/{child.name}/contracts/')
+                                if child.name == 'openzeppelin-contracts':
+                                    remap_list.append(f'@openzeppelin/contracts/=/repo/lib/{child.name}/contracts/')
+                                elif child.name == 'openzeppelin-contracts-upgradeable':
+                                    remap_list.append(f'@openzeppelin/contracts-upgradeable/=/repo/lib/{child.name}/contracts/')
+                            elif (child / 'src').is_dir():
+                                remap_list.append(f'{child.name}/=/repo/lib/{child.name}/src/')
+                    except OSError:
+                        pass
+                if remap_list:
+                    solc_extra_args += ['--solc-remaps', ' '.join(remap_list)]
 
             command = [
                 *base_command,
