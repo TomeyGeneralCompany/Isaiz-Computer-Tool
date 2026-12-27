@@ -101,7 +101,7 @@ export async function searchSourcePage(root:string, full:string, query:string, o
       if(!discoverSourceEntry(entry))continue;
       const path=resolve(dir,entry.name);
       if(entry.isDirectory())yield* files(path);
-      else if(entry.isFile() && /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|php|rb|sol|json|yaml|yml)$/.test(entry.name))yield path;
+      else if(entry.isFile() && /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|php|rb|sol|vy|c|h|cpp|hpp|json|yaml|yml)$/.test(entry.name))yield path;
     }
   }
   for await (const path of files(full)) {

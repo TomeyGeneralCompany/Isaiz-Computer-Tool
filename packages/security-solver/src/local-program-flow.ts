@@ -613,7 +613,7 @@ export async function runLocalProgramHunt(program:SecurityProgram,signal?:AbortS
       kind:string;caseId:string;steps:unknown}>= [];
     if(!focus && process.env.LOCAL_CONTROLLER_OWNED_ACTIONS!=='false') {
       for(const path of new Set([...sourceHints,...eligiblePaths])) {
-        if(!/\.(?:py|js|cjs|mjs)$/.test(path))continue;
+        if(!/\.(?:py|js|cjs|mjs|ts|tsx|jsx)$/.test(path))continue;
         const repo=repos.find(r=>path.startsWith(relative(root,r.directory).split(sep).join('/')+'/'));
         if(!repo || missingDependencies.has(repo.url))continue;
         let code:string;
@@ -854,7 +854,7 @@ Do not claim production testing, JavaScript execution, file access or other effe
           // than another isolated test target. Promote helper -> renderer
           // once; do not re-probe a handler in place of an existing case.
           if(!focus && !controllerPromotedCaseId && firstCallerSelector && !isEntryBoundary &&
-             ['html_reflection','path_construction'].includes(kind)) {
+             ['html_reflection','path_construction','sql_construction','command_construction'].includes(kind)) {
             const callerPath=promotedCaller;
             try {
               const full=join(root,callerPath);
@@ -1478,7 +1478,7 @@ Do not claim production testing, JavaScript execution, file access or other effe
       const targetAsset=record.repositoryUrl+"/"+record.spec.file;assertAuthorizedTarget(program.scopeSummary,targetAsset);
       findings.push({title:controllerReportNarrative({kind:record.spec.kind,selector:record.spec.function,
         file:record.spec.file,caseId:candidate.caseId,callerFile:callerRelative,
-        callerLine:candidate.callerLine,behaviorObserved:record.result.behavior_observed}).title,severity:candidate.severity,vulnerabilityType:record.spec.kind==="html_reflection"?"CWE-116":record.spec.kind==="path_construction"?"CWE-22":"State assertion discrepancy",targetAsset,confidence:candidate.confidence,
+        callerLine:candidate.callerLine,behaviorObserved:record.result.behavior_observed}).title,severity:candidate.severity,vulnerabilityType:record.spec.kind==="html_reflection"?"CWE-116":record.spec.kind==="path_construction"?"CWE-22":record.spec.kind==="sql_construction"?"CWE-89":record.spec.kind==="command_construction"?"CWE-78":"State assertion discrepancy",targetAsset,confidence:candidate.confidence,
         reproductionCaseId:candidate.caseId,reproductionFingerprint:createHash("sha256").update(JSON.stringify({programId:program.id,repositoryUrl:record.repositoryUrl,commit:record.commit,file:record.spec.file,function:record.spec.function,kind:record.spec.kind,...(record.spec.sequence ? {sequence:record.spec.sequence} : {})})).digest("hex"),reportBody:report(candidate,record,candidate.caseId,callerRelative,
           buildControllerReportPacket({
             caseId:candidate.caseId,repositoryUrl:record.repositoryUrl,commit:record.commit,

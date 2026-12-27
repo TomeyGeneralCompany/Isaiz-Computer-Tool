@@ -6,7 +6,7 @@ export type IndexedRoute={entry:string;selector:string;chain:string[];sink:strin
 export async function indexedEntryRoutes(rootDir:string,eligible:string[]):Promise<IndexedRoute[]>{
   const root=await realpath(rootDir),code=new Map<string,string>();
   for(const p of [...new Set(eligible)]){
-    if(!/\.(?:py|js|cjs|mjs|java)$/.test(p)||p.startsWith('/')||p.split(/[\\/]/).includes('..'))continue;
+    if(!/\.(?:py|js|cjs|mjs|ts|tsx|jsx|java)$/.test(p)||p.startsWith('/')||p.split(/[\\/]/).includes('..'))continue;
     try{const full=await realpath(resolve(root,p)),rel=relative(root,full);
       if(rel==='..'||rel.startsWith('..'+sep))continue;
       const s=await readFile(full,'utf8');if(s.length<=256000)code.set(p,s);

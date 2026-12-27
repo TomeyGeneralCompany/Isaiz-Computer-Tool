@@ -18,7 +18,7 @@ export type ControllerSourceIndex={
   files:IndexedSourceFact[];rankedPaths:string[];
   limitation:string;
 };
-const extension=/\.(?:py|js|mjs|cjs|java|sol)$/;
+const extension=/\.(?:py|js|mjs|cjs|ts|tsx|jsx|java|sol|vy|go|rs|c|h|cpp|hpp)$/;
 const declaration=/^\s*(?:(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(|(?:export\s+)?(?:async\s+)?function\s+[A-Za-z_$][\w$]*\s*\(|(?:public|external|protected|private)\s+(?:(?:static|final)\s+)*(?:(?:String|void|[A-Za-z_$][\w$<>]*)\s+)?[A-Za-z_$][\w$]*\s*\(|(?:function|contract)\s+[A-Za-z_]\w*\s*[({])/gm;
 const relation=/\b(?:import|from|require\s*\(|extends|implements|is\s+[A-Z])/;
 const rank=(entry:IndexedSourceFact)=>entry.risk*100+sourcePriority(entry.path)*10+

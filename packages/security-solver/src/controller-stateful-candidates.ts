@@ -51,7 +51,7 @@ function parameterFixtures(parameters:string,python:boolean,fallback:number):Pol
 }
 export function sourceStatefulPlans(file:string,source:string):StatefulSourcePlan[] {
   if(source.length>256000)return [];
-  if(/\.(?:js|cjs|mjs)$/.test(file)) {
+  if(/\.(?:js|cjs|mjs|ts|tsx|jsx)$/.test(file)) {
     // The factory must demonstrably return an object literal with a method
     // declaration. Do not guess global methods from unrelated source.
     const factory=/\b(?:exports\.|export\s+(?:const|let)\s+)([A-Za-z][A-Za-z0-9_]*)\s*=\s*(?:async\s*)?(?:function(?:\s+[A-Za-z]\w*)?\s*\([^)]*\)|\([^)]*\)\s*=>)\s*\{/g;

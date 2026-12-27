@@ -28,7 +28,7 @@ export function controllerSourceRiskSignal(path:string,source:string):number {
       if(/^(?:deposit|withdraw|earlyWithdraw|topupDeposit|rolloverDeposit|mintVested|fund|claim|redeem|stake|unstake|borrow|repay|liquidate|swap|zap|rescue|skim)$/i.test(fnName))
         score=Math.max(score,12);
     }
-  }else if(/\.(?:py|js|mjs|cjs|java)$/.test(path)) {
+  }else if(/\.(?:py|js|mjs|cjs|ts|tsx|jsx|java)$/.test(path)) {
     const output=/(?:<p\b|<div\b|<span\b|<html\b|innerHTML|document\.write)/i.test(source);
     const returns=/\breturn\b/.test(source);
     const sanitizer=/\b(?:escape|escapeHtml|sanitize|htmlspecialchars|DOMPurify)\s*\(|\.replace\s*\(\s*(?:\/&|\s*"&")/i.test(source);
@@ -114,7 +114,7 @@ export async function prioritizeSourceCandidates(root:string,eligible:string[],f
   if(!focus) {
     const names=new Map<string,string[]>();
     for(const path of rankedPool) {
-      const baseName=path.split('/').at(-1)!.replace(/\.(?:sol|java|py|js|mjs|cjs)$/,'');
+      const baseName=path.split('/').at(-1)!.replace(/\.(?:sol|vy|java|py|js|mjs|cjs|ts|tsx|jsx|go|rs|c|h|cpp|hpp)$/,'');
       if(baseName==='__init__'||baseName==='index'||baseName.length<4)continue;
       const match=names.get(baseName)||[];
       match.push(path);names.set(baseName,match);
@@ -143,7 +143,7 @@ export async function prioritizeSourceCandidates(root:string,eligible:string[],f
     const segments=path.toLowerCase().split('/');
     const base=path.split('/').at(-1)||'';
     return !segments.some(part=>['test','tests','__tests__','generated','build','dist'].includes(part)) &&
-      !/^(?:Generated|Mock)[A-Z][^/]*[.](?:java|sol|py|js|mjs|cjs)$/.test(base);
+      !/^(?:Generated|Mock)[A-Z][^/]*[.](?:java|sol|vy|py|js|mjs|cjs|ts|tsx|jsx|go|rs|c|h|cpp|hpp)$/.test(base);
   });
   const navigationPool=nonGenerated.length>=8 ? nonGenerated : rankedPool;
   const leadScores=new Map<string,number>();

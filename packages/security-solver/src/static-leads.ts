@@ -22,7 +22,7 @@ export async function processStaticLeadQueue(investigate?: (program:SecurityProg
       let notes:any={}; try {const raw=JSON.parse(finding.analysisNotes || "{}");if(raw && typeof raw === "object" && !Array.isArray(raw)) notes=raw;} catch {}
       const prior=notes.staticInvestigation;
       if (["completed","invalid"].includes(prior?.state) ||
-          prior?.state === "unsupported" && !/\.(py|js|mjs|cjs|sol)$/.test(notes.lead?.file || "")) continue;
+          prior?.state === "unsupported" && !/\.(py|js|mjs|cjs|ts|tsx|jsx|java|sol|vy|go|rs|c|h|cpp|hpp)$/.test(notes.lead?.file || "")) continue;
       if (prior?.retryAfter && Date.parse(prior.retryAfter)>Date.now()) continue;
       const save=(state:string,detail:string,extra:Record<string,unknown>={}) => {
         // Re-read to preserve an operator dismissal that happened during inference.
@@ -40,8 +40,8 @@ export async function processStaticLeadQueue(investigate?: (program:SecurityProg
       if (file.startsWith("/") || file.includes("\\") || file.split("/").some(part=>part === ".." || !part)) {
         save("invalid","Invalid repository-relative source path.");continue;
       }
-      if (!/\.(py|js|mjs|cjs|sol)$/.test(file)) {
-        save("unsupported","Automatic reproduction supports Python, JavaScript and Solidity string functions (HTML reflection/path construction). This lead's language is unsupported; no vulnerability is established.");
+      if (!/\.(py|js|mjs|cjs|ts|tsx|jsx|java|sol|vy|go|rs|c|h|cpp|hpp)$/.test(file)) {
+        save("unsupported","Automatic verification supports Solidity, Vyper, Python, JavaScript/TypeScript, Java, Go, Rust, and C/C++ sources. This lead's language is unsupported; no vulnerability is established.");
         continue;
       }
       const program=finding.programId ? db.select().from(schema.securityPrograms).where(eq(schema.securityPrograms.id,finding.programId)).get() : undefined;

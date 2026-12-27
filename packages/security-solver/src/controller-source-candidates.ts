@@ -17,7 +17,7 @@ export async function rankTracedSourceCandidates(
   let checked=0;
   for(const path of [...new Set(paths)]) {
     if(checked>=maxFiles)break;
-    if(!/^source-[0-9]+\//.test(path)||!/\.(?:py|js|mjs|cjs|java)$/.test(path))continue;
+    if(!/^source-[0-9]+\//.test(path)||!/\.(?:py|js|mjs|cjs|ts|tsx|jsx|java|vy|go|rs|c|h|cpp|hpp)$/.test(path))continue;
     checked++;
     const repositoryName=path.split('/')[0];
     const repository=join(root,repositoryName);

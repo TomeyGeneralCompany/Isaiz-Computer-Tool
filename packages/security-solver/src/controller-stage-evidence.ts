@@ -9,7 +9,7 @@ export class ControllerSourceCoverage {
   finishIndex(files:readonly IndexedSource[]){
     if(this.frozen||!files.length)throw new Error('INVALID_SOURCE_INDEX');
     for(const file of files){
-      if(!/^source-[0-9]+\/.+\.(sol|java|py|js|mjs|cjs)$/.test(file.path)||
+      if(!/^source-[0-9]+\/.+\.(sol|vy|java|py|js|mjs|cjs|ts|tsx|jsx|go|rs|c|h|cpp|hpp)$/.test(file.path)||
         file.path.split('/').includes('..')||!Number.isSafeInteger(file.characters)||
         file.characters<0||!/^[0-9a-f]{64}$/.test(file.sha256)||
         this.index.has(file.path))throw new Error('INVALID_INDEX_ENTRY');

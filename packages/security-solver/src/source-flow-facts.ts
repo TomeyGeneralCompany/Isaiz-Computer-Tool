@@ -57,13 +57,17 @@ export async function traceSourceCalls(repository:string,file:string,selector:st
         const p=imp[1].replace(/\./g,'/')+'.py';
         if(await safeRead(p)){next={path:p,method:fn,binding:m[0]};break;}
       }
-    }else if(/\.(?:cjs|js|mjs)$/.test(currentFile)){
+    }else if(/\.(?:cjs|js|mjs|ts|tsx|jsx)$/.test(currentFile)){
       for(const m of body.matchAll(/\b([A-Za-z_$][\w$]*)\s*\(/g)){
         const fn=m[1];
-        const imp=new RegExp('(?:const|let|var)\\s*\\{[^}]*\\b'+fn+'\\b[^}]*\\}\\s*=\\s*require\\(["\\x27]([^"\\x27]+)["\\x27]\\)').exec(code);
-        if(!imp || !imp[1].startsWith('./'))continue;
-        const p=join(dirname(currentFile),imp[1]).split(sep).join('/');
-        if(await safeRead(p)){next={path:p,method:fn,binding:m[0]};break;}
+        const imp=new RegExp('(?:const|let|var)\\s*\\{[^}]*\\b'+fn+'\\b[^}]*\\}\\s*=\\s*require\\(["\\x27]([^"\\x27]+)["\\x27]\\)').exec(code)
+          || new RegExp('import\\s+\\{[^}]*\\b'+fn+'\\b[^}]*\\}\\s+from\\s+["\\x27]([^"\\x27]+)["\\x27]').exec(code);
+        if(!imp || !imp[1].startsWith('.'))continue;
+        const basePath=join(dirname(currentFile),imp[1]).split(sep).join('/');
+        for(const cand of [basePath,basePath+'.ts',basePath+'.tsx',basePath+'.js',basePath+'.mjs',basePath+'.cjs',basePath+'.jsx']){
+          if(await safeRead(cand)){next={path:cand,method:fn,binding:m[0]};break;}
+        }
+        if(next)break;
       }
     }
     if(!next)break;

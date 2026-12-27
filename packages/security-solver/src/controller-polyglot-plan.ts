@@ -14,7 +14,7 @@ export type ControllerPolyglotPlan={
 
 export function controllerPolyglotPlan(path:string,source:string,
   requested?:{query?:string;answer?:string}):ControllerPolyglotPlan|null {
-  if(source.length>256000 || !/\.(?:py|java|js|mjs|cjs)$/.test(path))return null;
+  if(source.length>256000 || !/\.(?:py|java|js|mjs|cjs|ts|tsx|jsx)$/.test(path))return null;
   const guided=guidedSourceProbe(path,source);
   const stateful=sourceStatefulPlans(path,source);
   // Java uses the same declaration-to-fixture planning policy as Solidity:
@@ -60,6 +60,7 @@ export function controllerPolyglotPlan(path:string,source:string,
  */
 export function canonicalControllerPolyglotIntent(path:string,source:string,
   requested:{query:string;answer:string}):ControllerPolyglotPlan|null {
+  if(requested.answer==='sql_construction' || requested.answer==='command_construction')return null;
   if(!requested.query.trim())return controllerPolyglotPlan(path,source);
   const choices:ControllerPolyglotPlan[]=[];
   for(const direct of guidedSourceProbes(path,source))
@@ -87,7 +88,7 @@ export function canonicalControllerPolyglotIntent(path:string,source:string,
  * All plans still require isolated execution and independent impact review.
  */
 export function controllerPolyglotPlans(path:string,source:string):ControllerPolyglotPlan[] {
-  if(source.length>256000 || !/\.(?:py|java|js|mjs|cjs)$/.test(path))return [];
+  if(source.length>256000 || !/\.(?:py|java|js|mjs|cjs|ts|tsx|jsx)$/.test(path))return [];
   const plans:ControllerPolyglotPlan[]=[];
   for(const hint of guidedSourceProbes(path,source))plans.push({
     action:'plan_probe',path,query:hint.functionName,answer:hint.kind,hypothesis:hint.hypothesis});

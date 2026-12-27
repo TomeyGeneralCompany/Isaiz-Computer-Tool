@@ -68,7 +68,7 @@ export interface LocalAuditLimits {
   /** Production acquisition explicitly enables controller-owned indexed scheduling. */
   controllerIndex?: boolean;
   /** An explicit task contract may require one specific local probe kind. */
-  requiredProbeKind?: 'html_reflection'|'path_construction';
+  requiredProbeKind?: 'html_reflection'|'path_construction'|'sql_construction'|'command_construction';
   dynamicAllowance?: boolean;
   /** Pre-read only authorized source pages for read-only independent review. */
   prefetchReadOnly?: boolean;
@@ -1681,7 +1681,7 @@ export async function runLocalAudit(
           }
           if(result.status==='behavior_observed' && !workflow.snapshot().verifiedEvidenceFocus) {
             const paths=(limits.initialSourcePaths||[]).filter(p=>p.startsWith('source-') &&
-              p!==path && /\.(?:py|js|mjs|cjs|java|sol)$/.test(p));
+              p!==path && /\.(?:py|js|mjs|cjs|ts|tsx|jsx|java|sol|vy|go|rs|c|h|cpp|hpp)$/.test(p));
             paths.sort((a,b)=>Number(/(?:caller|handler|route|controller|entry|server)/i.test(b))-
               Number(/(?:caller|handler|route|controller|entry|server)/i.test(a)));
             if(paths[0]) {
@@ -2875,7 +2875,7 @@ export async function runLocalAudit(
         // Keep prioritized paths first, then other actually inspected paths.
         const ranked=[...new Set([...(limits.initialSourcePaths||[]),
           ...workflow.snapshot().readPaths])].filter(path=>inspected.has(path) &&
-          path.startsWith('source-') && /\.(?:sol|java|py|js|mjs|cjs)$/.test(path));
+          path.startsWith('source-') && /\.(?:sol|vy|java|py|js|mjs|cjs|ts|tsx|jsx|go|rs|c|h|cpp|hpp)$/.test(path));
         const rankedInspected=[...new Set([...privilegedSolidityCandidates.keys(),...projectErc1155CallerPaths,...tracedCandidates.map(c=>c.path),...ranked].filter(path=>inspected.has(path)))];
         for(const path of rankedInspected) {
           try {
@@ -2986,7 +2986,7 @@ export async function runLocalAudit(
           ...projectErc1155CallerPaths,...tracedCandidates.map(c=>c.path),...(limits.initialSourcePaths||[])])];
         for(const candidate of rankedSources) {
           if(constraints.path?.length && !constraints.path.includes(candidate))continue;
-          if(!candidate.startsWith('source-') || !/\.(?:java|py|js|mjs|cjs|sol)$/.test(candidate) ||
+          if(!candidate.startsWith('source-') || !/\.(?:java|py|js|mjs|cjs|ts|tsx|jsx|sol|vy|go|rs|c|h|cpp|hpp)$/.test(candidate) ||
              inspected.has(candidate))continue;
           try {
             await safePath(candidate);
@@ -3008,7 +3008,7 @@ export async function runLocalAudit(
          constraints?.action?.includes('read_file') &&
          !workflow.snapshot().verifiedEvidenceFocus) {
         const remaining=[...new Set(limits.initialSourcePaths||[])].filter(path=>
-          path.startsWith('source-') && /\.(?:sol|java|py|js|mjs|cjs)$/.test(path) &&
+          path.startsWith('source-') && /\.(?:sol|vy|java|py|js|mjs|cjs|ts|tsx|jsx|go|rs|c|h|cpp|hpp)$/.test(path) &&
           !terminalReadPages.has(path) &&
           (!constraints?.path?.length || constraints.path.includes(path)));
         for(const candidate of remaining) {
@@ -3084,7 +3084,7 @@ export async function runLocalAudit(
          !workflow.snapshot().verifiedEvidenceFocus) {
         const snapshot=workflow.snapshot();
         const eligible=(limits.initialSourcePaths||[]).filter(path=>
-          /^source-[0-9]+\//.test(path) && /\.(?:sol|java|py|js|mjs|cjs)$/.test(path));
+          /^source-[0-9]+\//.test(path) && /\.(?:sol|vy|java|py|js|mjs|cjs|ts|tsx|jsx|go|rs|c|h|cpp|hpp)$/.test(path));
         const unreadRemaining=eligible.filter(path=>!terminalReadPages.has(path) && !snapshot.readPaths.includes(path));
         if(eligible.length && !unreadRemaining.length &&
            unresolvedProbes().length && !snapshot.pending) {
@@ -3125,7 +3125,7 @@ export async function runLocalAudit(
           } else if(permitted.includes('read_file')) {
             const outstanding=(limits.initialSourcePaths||[]).filter(path=>
               /^source-[0-9]+\//.test(path) &&
-              /\.(?:sol|java|py|js|mjs|cjs)$/.test(path) &&
+              /\.(?:sol|vy|java|py|js|mjs|cjs|ts|tsx|jsx|go|rs|c|h|cpp|hpp)$/.test(path) &&
               !terminalReadPages.has(path));
             for(const path of outstanding){
               try{
@@ -3143,7 +3143,7 @@ export async function runLocalAudit(
           if(!controllerAction && !snapshot.pending &&
              !(limits.initialSourcePaths||[]).some(path=>
                /^source-[0-9]+\//.test(path) &&
-               /\.(?:sol|java|py|js|mjs|cjs)$/.test(path) &&
+               /\.(?:sol|vy|java|py|js|mjs|cjs|ts|tsx|jsx|go|rs|c|h|cpp|hpp)$/.test(path) &&
                !terminalReadPages.has(path)) &&
              workflow.finishControllerCandidates()) {
             constraints=await workflow.constraints();
@@ -3197,7 +3197,7 @@ export async function runLocalAudit(
           controllerAction=null;
           const candidates=(limits.initialSourcePaths||[]).filter(path=>
             /^source-[0-9]+\//.test(path) &&
-            /\.(?:sol|java|py|js|mjs|cjs)$/.test(path) &&
+            /\.(?:sol|vy|java|py|js|mjs|cjs|ts|tsx|jsx|go|rs|c|h|cpp|hpp)$/.test(path) &&
             !terminalReadPages.has(path) && !controllerStalledPaths.has(path));
           for(const path of candidates) {
             try {
@@ -3620,7 +3620,7 @@ export async function runLocalAudit(
             const snapshot=workflow.snapshot();
             let fallback='';
             for(const hint of limits.initialSourcePaths||[]) {
-              if(!hint.startsWith('source-') || !/\.(?:py|js|mjs|cjs|java|sol)$/.test(hint) ||
+              if(!hint.startsWith('source-') || !/\.(?:py|js|mjs|cjs|ts|tsx|jsx|java|sol|vy|go|rs|c|h|cpp|hpp)$/.test(hint) ||
                  snapshot.readPaths.includes(hint))continue;
               try {await safePath(hint);fallback=hint;break;}catch{}
             }
@@ -3715,7 +3715,7 @@ export async function runLocalAudit(
         // request contract as Solidity. The model may choose an actual method,
         // but its guessed kind, typed arguments and sequence are never trusted.
         if(!controllerAction && workflow && ['plan_probe','probe_intent'].includes(action.action) &&
-           action.path.startsWith('source-') && /\.(?:java|py|js|mjs|cjs)$/.test(action.path)) {
+           action.path.startsWith('source-') && /\.(?:java|py|js|mjs|cjs|ts|tsx|jsx)$/.test(action.path)) {
           try {
             const full=await safePath(action.path);
             const grounded=canonicalControllerPolyglotIntent(action.path,
@@ -3738,12 +3738,12 @@ export async function runLocalAudit(
         const automaticProbe=action.action==='probe_intent';
         if(automaticProbe) {
           action.action='plan_probe';
-          if(!action.query.trim() && ['html_reflection','path_construction'].includes(action.answer)) {
+          if(!action.query.trim() && ['html_reflection','path_construction','sql_construction','command_construction'].includes(action.answer)) {
             try {
               const full=await safePath(action.path);
               const choices=full.endsWith('.java')
                 ? await supportedJavaProbeHints(full,24)
-                : (await probeChoices(full,action.answer as 'html_reflection'|'path_construction',24)).map(choice=>choice.selector);
+                : (await probeChoices(full,action.answer as 'html_reflection'|'path_construction'|'sql_construction'|'command_construction',24)).map(choice=>choice.selector);
               if(choices.length===1) {
                 action.query=choices[0];
                 await appendFile(logFile,'[PROBE_INTENT_RESOLVED] '+JSON.stringify({path:action.path,query:action.query,kind:action.answer})+'\n');
@@ -3966,8 +3966,10 @@ export async function runLocalAudit(
             const narrative=[candidate?.title,candidate?.ratingReason,candidate?.impact].filter(x=>typeof x==='string').join(' ');
             const selector=narrative.match(/\b([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*)\b/)?.[1];
             const kind=/path.construction|path traversal|directory traversal/i.test(narrative)?'path_construction':
+              /sql.construction|sql injection|interpolated sql/i.test(narrative)?'sql_construction':
+              /command.construction|command injection|shell injection|os command/i.test(narrative)?'command_construction':
               /html.reflection|html injection|html output/i.test(narrative)?'html_reflection':null;
-            if(workflow.snapshot().readPaths.includes(path) && selector && kind && /\.(?:java|py|js|mjs|cjs|sol)$/.test(path)) {
+            if(workflow.snapshot().readPaths.includes(path) && selector && kind && /\.(?:java|py|js|mjs|cjs|ts|tsx|jsx|sol)$/.test(path)) {
               let declared=false;
               try {const full=await safePath(path);declared=path.endsWith('.sol')?
                 await solidityIndex.hasFunction(full,selector):await declaredProbeTarget(full,selector);}catch{}
@@ -4032,7 +4034,7 @@ export async function runLocalAudit(
         }
         if(action.action==='plan_probe') {
           if(!workflow)throw new Error('Probe planning requires production workflow');
-          if(/\.(?:sol|java|py|js|mjs|cjs)$/.test(action.path)) {
+          if(/\.(?:sol|java|py|js|mjs|cjs|ts|tsx|jsx)$/.test(action.path)) {
             let declared=false;
             try {
               const target=await safePath(action.path);
@@ -4072,7 +4074,7 @@ export async function runLocalAudit(
               const choices=alternatives.filter(selector=>selector!==action.query);
               const nextPaths=(limits.initialSourcePaths||[]).filter(p=>
                 p.startsWith('source-') && p!==action.path &&
-                /\.(?:java|sol|py|js|mjs|cjs)$/.test(p));
+                /\.(?:java|sol|vy|py|js|mjs|cjs|ts|tsx|jsx|go|rs|c|h|cpp|hpp)$/.test(p));
               const caller=nextPaths.find(p=>/(?:caller|handler|program|state|manager|service|controller)/i.test(p))||
                 nextPaths[0];
               const feedback='PROBE_UNSUPPORTED_NOT_HYPOTHESIS_REJECTED: '+action.query+
@@ -4330,7 +4332,7 @@ export async function runLocalAudit(
           if(observations.length) {
             const observed=observations.at(-1)!;
             const known=(limits.initialSourcePaths||[]).filter(p=>
-              p.startsWith('source-') && /\.(?:py|js|mjs|cjs|java|sol)$/.test(p) && p!==observed.path);
+              p.startsWith('source-') && /\.(?:py|js|mjs|cjs|ts|tsx|jsx|java|sol|vy|go|rs|c|h|cpp|hpp)$/.test(p) && p!==observed.path);
             known.sort((a,b)=>Number(/(?:caller|handler|route|controller|entry|server)/i.test(b))-
               Number(/(?:caller|handler|route|controller|entry|server)/i.test(a)));
             if(repeatedRejectedConclusions>=2 && known.length && postProbeRecoveryReads<2) {
@@ -4450,7 +4452,7 @@ export async function runLocalAudit(
                 .map(o=>JSON.stringify([o.path,o.function])));
               const candidates:string[]=[];
               for(const path of snapshot.readPaths) {
-                if(!/\.(?:py|js|mjs|cjs|java)$/.test(path))continue;
+                if(!/\.(?:py|js|mjs|cjs|ts|tsx|jsx|java)$/.test(path))continue;
                 try {
                   const full=await safePath(path);
                   for(const selector of await sourceDeclarationHints(full)) {
@@ -4477,7 +4479,7 @@ export async function runLocalAudit(
              workflow.snapshot().observations.some(o=>o.status==='behavior_observed')) {
             const inspected=new Set(workflow.snapshot().readPaths);
             const paths=(limits.initialSourcePaths||[]).filter(path=>
-              path.startsWith('source-') && /\.(?:py|js|mjs|cjs|java|sol)$/.test(path));
+              path.startsWith('source-') && /\.(?:py|js|mjs|cjs|ts|tsx|jsx|java|sol|vy|go|rs|c|h|cpp|hpp)$/.test(path));
             const next=paths.find(path=>!finalCallerRecoveries.has(path) &&
               (/(?:caller|handler|route|controller|entry|server)/i.test(path) || !inspected.has(path)));
             if(next) {
@@ -4649,7 +4651,7 @@ export async function runLocalAudit(
               // Prefer production source with a recorded unread cursor.
               const candidates=(limits.initialSourcePaths||[]).filter(candidate=>
                 /^source-[0-9]+\//.test(candidate) &&
-                /\.(?:sol|java|py|js|mjs|cjs)$/.test(candidate) &&
+                /\.(?:sol|vy|java|py|js|mjs|cjs|ts|tsx|jsx|go|rs|c|h|cpp|hpp)$/.test(candidate) &&
                 candidate!==path && !terminalReadPages.has(candidate));
               const production=candidates.filter(candidate=>
                 !/(?:^|\/)(?:test|tests|__tests__|fixtures|mocks)(?:\/|$)/i.test(candidate));
@@ -4726,7 +4728,7 @@ export async function runLocalAudit(
               const readPaths=new Set(workflow.snapshot().readPaths);
               const next=(limits.initialSourcePaths||[]).find(candidate=>
                 /^source-[0-9]+\//.test(candidate) &&
-                /\.(?:py|js|mjs|cjs|java|sol)$/.test(candidate) &&
+                /\.(?:py|js|mjs|cjs|ts|tsx|jsx|java|sol|vy|go|rs|c|h|cpp|hpp)$/.test(candidate) &&
                 candidate!==path && !readPaths.has(candidate));
               if(next) {
                 const nextFull=await safePath(next);

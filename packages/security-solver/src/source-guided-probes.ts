@@ -26,7 +26,7 @@ export function guidedSourceProbes(path:string,code:string):GuidedProbe[] {
     }
     return found;
   }
-  if(/\.(?:js|mjs|cjs)$/.test(path) && code.length<=256000) {
+  if(/\.(?:js|mjs|cjs|ts|tsx|jsx)$/.test(path) && code.length<=256000) {
     // Exported one-input CommonJS or ESM functions whose literal returned
     // expression produces HTML are eligible for the same isolated verifier.
     // A source-level match is only a hypothesis, never vulnerability proof.
@@ -83,7 +83,7 @@ export function guidedSourceProbe(path:string,code:string):GuidedProbe|null {
 export async function guidedProbeAcrossSourceChain(root:string,path:string,code:string):Promise<GuidedProbe|null> {
   const direct=guidedSourceProbe(path,code);
   if(direct)return direct;
-  if(!/\.(?:java|py|js|mjs|cjs)$/.test(path))return null;
+  if(!/\.(?:java|py|js|mjs|cjs|ts|tsx|jsx)$/.test(path))return null;
   const prefix=path.split('/')[0];
   if(!/^source-[0-9]+$/.test(prefix))return null;
   const repoRoot=join(root,prefix);
