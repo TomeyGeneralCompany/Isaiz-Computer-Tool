@@ -6,8 +6,10 @@ MODE="full"
 for arg in "$@"; do
   case "$arg" in
     --core) MODE="core" ;;
+    --solidity) MODE="solidity" ;;
+    --polyglot) MODE="polyglot" ;;
     --full) MODE="full" ;;
-    *) echo "Usage: $0 [--core|--full]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--core|--solidity|--polyglot|--full]" >&2; exit 2 ;;
   esac
 done
 ROOT="${LOTUS_SPECIALIST_ROOT:-$HOME/.lotus-tools}"
@@ -36,7 +38,10 @@ setup_python() {
     "libcst==1.9.0" "z3-solver==5.4.1.0" "tree-sitter==0.26.1" \
     "tree-sitter-python==0.25.0" "tree-sitter-javascript==0.25.0" \
     "tree-sitter-java==0.23.5"
-  "$ROOT/python/bin/python" -m pip install "tree-sitter-solidity" >/dev/null 2>&1 || true
+  "$ROOT/python/bin/python" -m pip install "bandit" "ruff" >/dev/null 2>&1 || true
+  "$ROOT/python/bin/python" -m pip install "tree-sitter-solidity" "tree-sitter-go" "tree-sitter-rust" "tree-sitter-c" "tree-sitter-cpp" >/dev/null 2>&1 || true
+  [[ -x "$ROOT/python/bin/bandit" ]] && ln -sf "$ROOT/python/bin/bandit" "$ROOT/bin/bandit" || true
+  [[ -x "$ROOT/python/bin/ruff" ]] && ln -sf "$ROOT/python/bin/ruff" "$ROOT/bin/ruff" || true
   "$ROOT/python/bin/python3" - <<'PY'
 import libcst, z3, tree_sitter, tree_sitter_python, tree_sitter_java, tree_sitter_javascript
 assert z3.Solver().check() == z3.sat
@@ -161,21 +166,73 @@ setup_medusa() {
   chmod +x "$ROOT/bin/medusa"; "$ROOT/bin/medusa" --version
 }
 
+setup_eslint() {
+  if [[ -x "$ROOT/bin/eslint" ]] && "$ROOT/bin/eslint" --version >/dev/null 2>&1; then
+    echo "[SPECIALIST_CACHED] eslint already verified"; return 0
+  fi
+  mkdir -p "$ROOT/eslint"
+  npm install --prefix "$ROOT/eslint" --ignore-scripts --no-audit --no-fund eslint@9 eslint-plugin-security
+  ln -sf "$ROOT/eslint/node_modules/.bin/eslint" "$ROOT/bin/eslint"
+  "$ROOT/bin/eslint" --version
+}
+
+setup_pmd() {
+  if [[ -x "$ROOT/bin/pmd" ]] && "$ROOT/bin/pmd" --version >/dev/null 2>&1; then
+    echo "[SPECIALIST_CACHED] pmd already verified"; return 0
+  fi
+  local ver="7.11.0"
+  local url="https://github.com/pmd/pmd/releases/download/pmd_releases%2F${ver}/pmd-dist-${ver}-bin.zip"
+  local zip="$ROOT/downloads/pmd-${ver}.zip"
+  fetch "$url" "$zip"
+  mkdir -p "$ROOT/pmd"
+  unzip -qo "$zip" -d "$ROOT/pmd"
+  local bin; bin="$(find "$ROOT/pmd" -maxdepth 4 -type f -name pmd | head -1)"; [[ -n "$bin" ]]
+  chmod +x "$bin"; ln -sf "$bin" "$ROOT/bin/pmd"
+  "$ROOT/bin/pmd" --version
+}
+
+setup_gosec() {
+  if [[ -x "$ROOT/bin/gosec" ]] && "$ROOT/bin/gosec" -version >/dev/null 2>&1; then
+    echo "[SPECIALIST_CACHED] gosec already verified"; return 0
+  fi
+  local ver="2.22.2"
+  local url="https://github.com/securego/gosec/releases/download/v${ver}/gosec_${ver}_linux_amd64.tar.gz"
+  local tgz="$ROOT/downloads/gosec-${ver}.tar.gz"
+  fetch "$url" "$tgz"
+  tar -xzf "$tgz" -C "$ROOT/bin" gosec
+  chmod +x "$ROOT/bin/gosec"; "$ROOT/bin/gosec" -version
+}
+
+setup_osv_scanner() {
+  if [[ -x "$ROOT/bin/osv-scanner" ]] && "$ROOT/bin/osv-scanner" --version >/dev/null 2>&1; then
+    echo "[SPECIALIST_CACHED] osv-scanner already verified"; return 0
+  fi
+  local ver="2.0.1"
+  local url="https://github.com/google/osv-scanner/releases/download/v${ver}/osv-scanner_linux_amd64"
+  fetch "$url" "$ROOT/bin/osv-scanner"
+  chmod +x "$ROOT/bin/osv-scanner"; "$ROOT/bin/osv-scanner" --version
+}
+
 attempt python-specialists setup_python
 attempt javaparser setup_javaparser
 attempt foundry setup_foundry
 attempt solhint setup_solhint
+attempt eslint setup_eslint
 if [[ "$MODE" == "full" || "$MODE" == "solidity" ]]; then
   attempt aderyn setup_aderyn
   attempt halmos setup_halmos
   attempt echidna setup_echidna
   attempt medusa setup_medusa
   attempt mythril setup_mythril
-  if [[ "$MODE" == "full" ]]; then
-    attempt joern setup_joern
-  fi
-else
-  echo "[SPECIALIST_SKIPPED] aderyn,halmos,echidna,medusa,mythril,joern (mode=core; pass --solidity or --full to install)"
+fi
+if [[ "$MODE" == "full" || "$MODE" == "polyglot" ]]; then
+  attempt pmd setup_pmd
+  attempt gosec setup_gosec
+  attempt osv-scanner setup_osv_scanner
+  attempt joern setup_joern
+fi
+if [[ "$MODE" == "core" ]]; then
+  echo "[SPECIALIST_SKIPPED] aderyn,halmos,echidna,medusa,mythril,pmd,gosec,osv-scanner,joern (mode=core; pass --solidity, --polyglot, or --full to install)"
 fi
 export MYTHRIL_BIN="$ROOT/mythril/bin/myth"
 export JOERN_HOME="$(cat "$ROOT/joern-path.txt" 2>/dev/null || echo "$ROOT/joern")"
@@ -192,6 +249,12 @@ export LOTUS_PYTHON="$ROOT/python/bin/python3"
   printf 'export ECHIDNA_BIN=%q\n' "$ROOT/bin/echidna"
   printf 'export MEDUSA_BIN=%q\n' "$ROOT/bin/medusa"
   printf 'export SOLHINT_BIN=%q\n' "$ROOT/bin/solhint"
+  printf 'export BANDIT_BIN=%q\n' "$ROOT/bin/bandit"
+  printf 'export RUFF_BIN=%q\n' "$ROOT/bin/ruff"
+  printf 'export ESLINT_BIN=%q\n' "$ROOT/bin/eslint"
+  printf 'export PMD_BIN=%q\n' "$ROOT/bin/pmd"
+  printf 'export GOSEC_BIN=%q\n' "$ROOT/bin/gosec"
+  printf 'export OSV_SCANNER_BIN=%q\n' "$ROOT/bin/osv-scanner"
 } > "$ROOT/env.sh"
 echo "[SPECIALIST_VERSIONS]"
 python3 -m pip freeze 2>/dev/null | grep -E '^(libcst|z3-solver|tree-sitter)' || true

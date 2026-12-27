@@ -73,14 +73,17 @@ function mapJavaParserFact(rawKind: string, detail: string): { kind: ProgramFact
   if (rawKind === "entry_point") return { kind: "entry_point", severity: "info" };
   if (rawKind === "auth_guard") return { kind: "auth_guard", severity: "info" };
   const low = detail.toLowerCase();
-  if (low.includes("sql") || low.includes("executequery") || low.includes("executeupdate")) {
+  if (low.includes("sql") || low.includes("executequery") || low.includes("executeupdate") || low.includes("createstatement")) {
     return { kind: "sink_sql", severity: "high" };
   }
-  if (low.includes("deserializ") || low.includes("readobject") || low.includes("objectinputstream")) {
+  if (low.includes("deserializ") || low.includes("readobject") || low.includes("objectinputstream") || low.includes("xmldecoder") || low.includes("xstream") || low.includes("jackson")) {
     return { kind: "sink_deserialization", severity: "critical" };
   }
-  if (low.includes("filesystem") || low.includes("readstring")) {
+  if (low.includes("filesystem") || low.includes("readstring") || low.includes("readallbytes")) {
     return { kind: "sink_path", severity: "high" };
+  }
+  if (low.includes("xxe") || low.includes("ssrf") || low.includes("jndi") || low.includes("spel")) {
+    return { kind: "static_finding", severity: "critical" };
   }
   return { kind: "sink_command", severity: "critical" };
 }

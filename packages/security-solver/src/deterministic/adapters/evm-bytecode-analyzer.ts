@@ -501,6 +501,65 @@ export function analyzeSolidityFileDeep(file: string, source: string): ProgramFa
       "Authorization check relies on tx.origin instead of msg.sender");
   }
 
+  // 12b. ERC-4626 first-depositor / share-inflation attack
+  if (/\b(?:deposit|mint)\s*\([^)]*\)[\s\S]{0,600}\btotalSupply\b/.test(source) &&
+      /\bbalanceOf\s*\(\s*address\s*\(\s*this\s*\)\s*\)/.test(source) &&
+      !/_decimalsOffset|virtualShares|MINIMUM_LIQUIDITY|1e3|DEAD_SHARES/.test(source)) {
+    const m = source.match(/\btotalSupply\b/);
+    addFact(facts, file, lineNumberAt(source, m?.index ?? 0), "high", "erc4626-first-depositor-inflation",
+      "Vault share calculation uses live balanceOf(address(this)) without virtual-shares/dead-shares offset (ERC-4626 inflation attack risk)");
+  }
+
+  // 12c. Fee-on-transfer token accounting mismatch
+  for (const fot of source.matchAll(/\.safeTransferFrom\s*\(\s*msg\.sender\s*,\s*address\s*\(\s*this\s*\)\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)|\.transferFrom\s*\(\s*msg\.sender\s*,\s*address\s*\(\s*this\s*\)\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/g)) {
+    const idx = fot.index ?? 0;
+    const windowText = source.slice(Math.max(0, idx - 250), Math.min(source.length, idx + 350));
+    if (!/balanceBefore|beforeBalance|balBefore|balanceAfter\s*-/.test(windowText)) {
+      addFact(facts, file, lineNumberAt(source, idx), "medium", "fee-on-transfer-accounting",
+        `Token deposit transferFrom('${fot[1] || fot[2]}') credits nominal amount without measuring balanceAfter - balanceBefore`);
+    }
+  }
+
+  // 12d. Flash-loan callback missing pool/initiator validation
+  for (const fl of source.matchAll(/\bfunction\s+(executeOperation|onFlashLoan|uniswapV2Call|uniswapV3FlashCallback|pancakeCall|receiveFlashLoan)\s*\(/g)) {
+    const idx = fl.index ?? 0;
+    const body = source.slice(idx, Math.min(source.length, idx + 700));
+    if (!/msg\.sender\s*==|onlyPool|onlyLendingPool|onlyVault/.test(body) || !/initiator\s*==|sender\s*==\s*address\s*\(\s*this\s*\)/.test(body)) {
+      addFact(facts, file, lineNumberAt(source, idx), "critical", "flashloan-callback-unauthenticated",
+        `Flash-loan callback '${fl[1]}()' appears to lack strict msg.sender pool or initiator == address(this) authentication`,
+        { callback: fl[1] }, fl[1]);
+    }
+  }
+
+  // 12e. Read-only reentrancy risk (external ETH transfer + public view share/price getter without lock check)
+  if (/\.call\{[^}]*value\s*:/.test(source) && /\bfunction\s+(?:getPrice|getVirtualPrice|exchangeRate|sharePrice|convertToAssets)\b[^{]*\bview\b/.test(source)) {
+    const m = source.match(/\bfunction\s+(getPrice|getVirtualPrice|exchangeRate|sharePrice|convertToAssets)\b/);
+    if (m && !/locked|reentrancyGuard|_status/.test(source.slice(m.index ?? 0, (m.index ?? 0) + 320))) {
+      addFact(facts, file, lineNumberAt(source, m.index ?? 0), "high", "read-only-reentrancy-oracle",
+        `View pricing getter '${m[1]}()' in contract with external ETH call does not check reentrancy lock state (read-only reentrancy risk)`,
+        { getter: m[1] }, m[1]);
+    }
+  }
+
+  // 12f. EIP-2612 permit front-running DoS (bare .permit() without try/catch)
+  for (const pm of source.matchAll(/\.permit\s*\(/g)) {
+    const idx = pm.index ?? 0;
+    const before = source.slice(Math.max(0, idx - 60), idx);
+    if (!/\btry\b/.test(before)) {
+      addFact(facts, file, lineNumberAt(source, idx), "medium", "eip2612-permit-frontrun-dos",
+        "Bare .permit() call without try/catch can be griefed/front-run to revert the outer transaction");
+    }
+  }
+
+  // 12g. Swap missing slippage or deadline protection
+  for (const sw of source.matchAll(/\b(?:swapExactTokensForTokens|swapExactETHForTokens|exactInputSingle|exactInput)\s*\([^;]{0,280}\)/g)) {
+    const call = sw[0];
+    if (/,\s*0\s*,|amountOutMinimum\s*:\s*0\b|deadline\s*:\s*block\.timestamp\b/.test(call)) {
+      addFact(facts, file, lineNumberAt(source, sw.index ?? 0), "high", "swap-zero-slippage-or-deadline",
+        "DEX swap call specifies zero minimum output or block.timestamp deadline (sandwich/MEV extraction risk)");
+    }
+  }
+
   // 13. Compiled EVM bytecode disassembly & selector collision check
   const compiledContracts = tryCompileForBytecode(file, source);
   if (compiledContracts) {

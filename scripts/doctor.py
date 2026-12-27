@@ -51,6 +51,16 @@ checks["deterministic_specialists"] = {
     "medusa": (specialist_root / "bin/medusa").is_file() or bool(shutil.which("medusa")),
     "solhint": (specialist_root / "bin/solhint").is_file() or (ROOT / "node_modules/.bin/solhint").is_file() or bool(shutil.which("solhint")),
     "evm_bytecode_analyzer": True,
+    "multi_language_analyzer": True,
+    "bandit": (specialist_root / "bin/bandit").is_file() or (specialist_root / "python/bin/bandit").is_file() or bool(shutil.which("bandit")),
+    "ruff": (specialist_root / "bin/ruff").is_file() or (specialist_root / "python/bin/ruff").is_file() or bool(shutil.which("ruff")),
+    "eslint": (specialist_root / "bin/eslint").is_file() or (ROOT / "node_modules/.bin/eslint").is_file() or bool(shutil.which("eslint")),
+    "pmd": (specialist_root / "bin/pmd").is_file() or bool(shutil.which("pmd")),
+    "spotbugs": (specialist_root / "bin/spotbugs").is_file() or bool(shutil.which("spotbugs")),
+    "gosec": (specialist_root / "bin/gosec").is_file() or bool(shutil.which("gosec")),
+    "cargo_audit": (specialist_root / "bin/cargo-audit").is_file() or bool(shutil.which("cargo-audit")),
+    "osv_scanner": (specialist_root / "bin/osv-scanner").is_file() or bool(shutil.which("osv-scanner")),
+    "certora": bool(shutil.which("certoraRun")),
     "javaparser": (specialist_root / "javaparser-path.txt").is_file() or (specialist_root / "javaparser-core-3.26.3.jar").is_file(),
 }
 checks["workers"] = {

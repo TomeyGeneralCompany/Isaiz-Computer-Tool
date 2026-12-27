@@ -67,6 +67,8 @@ function detectLang(path: string): FactLanguage {
   if (low.endsWith(".py")) return "python";
   if (low.endsWith(".java")) return "java";
   if (/\.(?:[cm]?js|jsx|[cm]?ts|tsx)$/.test(low)) return "javascript";
+  if (low.endsWith(".go")) return "go";
+  if (/\.(?:c|h|cc|cpp|cxx|hpp|hh)$/.test(low)) return "c_cpp";
   return "unknown";
 }
 
@@ -162,7 +164,7 @@ export interface JoernRunResult extends AdapterExtractionResult {
 }
 
 export function runJoernCpgAnalysis(input: AdapterExtractionInput, timeoutMs = 120_000): JoernRunResult {
-  const supported = input.sources.filter((s) => /\.(?:java|py|[cm]?js|ts)$/i.test(s.path));
+  const supported = input.sources.filter((s) => /\.(?:java|py|[cm]?js|jsx|[cm]?ts|tsx|go|c|h|cc|cpp|cxx|hpp)$/i.test(s.path));
   if (supported.length === 0 || !isJoernAvailable()) {
     return { adapter: "joern", status: "unavailable", symbols: [], facts: [], edges: [] };
   }

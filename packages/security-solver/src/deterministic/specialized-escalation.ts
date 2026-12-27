@@ -60,7 +60,28 @@ import {
 import {
   isSolidityValidationToolsAvailable,
   inspectSoliditySourceWithValidationTools,
+  instrumentSolidityWithScribble,
 } from "./adapters/solidity-validation-adapter";
+import {
+  isBanditAvailable,
+  isRuffAvailable,
+  runBanditPythonAnalysis,
+  runRuffPythonSecurityAnalysis,
+} from "./adapters/bandit-adapter";
+import {
+  isEslintAvailable,
+  runEslintSecurityAnalysis,
+} from "./adapters/eslint-security-adapter";
+import {
+  isPmdAvailable,
+  runPmdJavaAnalysis,
+} from "./adapters/java-sast-adapter";
+import {
+  isGosecAvailable,
+  isOsvScannerAvailable,
+  runGosecGoAnalysis,
+  runOsvScannerAnalysis,
+} from "./adapters/polyglot-sast-adapter";
 import {
   isIsolatedJsSandboxAvailable,
   runFastCheckJsProbe,
@@ -79,7 +100,14 @@ export type EscalationAdapterName =
   | "medusa"
   | "solhint"
   | "solidity-validation-tools"
-  | "fast-check";
+  | "scribble"
+  | "fast-check"
+  | "bandit"
+  | "ruff"
+  | "eslint-security"
+  | "pmd"
+  | "gosec"
+  | "osv-scanner";
 
 export interface EscalationStepRecord {
   adapter: EscalationAdapterName;
@@ -131,6 +159,12 @@ export interface SpecializedEscalationHooks {
   runAderyn?: (input: { file: string; contractSource: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
   runHalmos?: (input: { file: string; contractSource: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
   runSolhint?: (input: { file: string; contractSource: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
+  runBandit?: (input: { file: string; source: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
+  runRuff?: (input: { file: string; source: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
+  runEslint?: (input: { file: string; source: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
+  runPmd?: (input: { file: string; source: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
+  runGosec?: (input: { file: string; source: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
+  runOsvScanner?: (input: { repositoryDir: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
   isolatedJsEvaluator?: IsolatedJsBatchEvaluator;
 }
 
@@ -160,9 +194,13 @@ export interface ClosedLoopLeadResult {
 function detectLanguageFromPath(filePath: string): FactLanguage {
   const low = filePath.toLowerCase();
   if (low.endsWith(".sol")) return "solidity";
+  if (low.endsWith(".vy")) return "vyper";
   if (/\.(?:[cm]?js|jsx|[cm]?ts|tsx)$/.test(low)) return "javascript";
   if (low.endsWith(".py")) return "python";
   if (low.endsWith(".java")) return "java";
+  if (low.endsWith(".go")) return "go";
+  if (low.endsWith(".rs")) return "rust";
+  if (/\.(?:c|h|cc|cpp|cxx|hpp|hh)$/.test(low)) return "c_cpp";
   return "unknown";
 }
 
@@ -1244,6 +1282,107 @@ export function runClosedLoopLeadAnalysis(input: ClosedLoopLeadInput): ClosedLoo
         if (eRes.facts.length > 0) escalatedAdapters.push("echidna");
         steps.push({ adapter: "echidna", attempted: true, reason: "Trail of Bits Echidna stateful property fuzzing", status: "executed", factsAdded: eRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
       }
+    }
+  }
+
+  // 11. Scribble specification instrumentation (when Solidity source contains Scribble annotations)
+  if (
+    !provedUnsat &&
+    language === "solidity" &&
+    targetSource &&
+    /\/\/\/\s*#(?:if_succeeds|invariant|assert|if_updated|if_assigned)\b/.test(targetSource.content) &&
+    isSolidityValidationToolsAvailable()
+  ) {
+    const t0 = Date.now();
+    const scRes = instrumentSolidityWithScribble({ sourceContent: targetSource.content, timeoutMs: 25_000 });
+    steps.push({
+      adapter: "scribble",
+      attempted: true,
+      reason: "Scribble formal property annotation instrumentation",
+      status: scRes.ok ? "executed" : scRes.available ? "error" : "unavailable",
+      factsAdded: 0,
+      edgesAdded: 0,
+      elapsedMs: Date.now() - t0,
+      detail: scRes.error,
+    });
+    if (scRes.ok) escalatedAdapters.push("scribble");
+  }
+
+  // 12. Python Bandit & Ruff security SAST escalation
+  if (!provedUnsat && language === "python" && targetSource) {
+    if (input.hooks?.runBandit || isBanditAvailable()) {
+      const t0 = Date.now();
+      const bRes = input.hooks?.runBandit
+        ? input.hooks.runBandit({ file: input.lead.path, source: targetSource.content, lead: input.lead })
+        : runBanditPythonAnalysis({ file: input.lead.path, source: targetSource.content, allSources: input.sources, timeoutMs: 25_000 });
+      if (bRes.status === "completed") {
+        addedFacts.push(...bRes.facts);
+        if (bRes.facts.length > 0) escalatedAdapters.push("bandit");
+        steps.push({ adapter: "bandit", attempted: true, reason: "Bandit Python security SAST pass", status: "executed", factsAdded: bRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
+      }
+    }
+    if (input.hooks?.runRuff || isRuffAvailable()) {
+      const t0 = Date.now();
+      const rRes = input.hooks?.runRuff
+        ? input.hooks.runRuff({ file: input.lead.path, source: targetSource.content, lead: input.lead })
+        : runRuffPythonSecurityAnalysis({ file: input.lead.path, source: targetSource.content, allSources: input.sources, timeoutMs: 20_000 });
+      if (rRes.status === "completed") {
+        addedFacts.push(...rRes.facts);
+        if (rRes.facts.length > 0) escalatedAdapters.push("ruff");
+        steps.push({ adapter: "ruff", attempted: true, reason: "Ruff Python security (S-rules) pass", status: "executed", factsAdded: rRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
+      }
+    }
+  }
+
+  // 13. JavaScript/TypeScript ESLint Security escalation
+  if (!provedUnsat && language === "javascript" && targetSource && (input.hooks?.runEslint || isEslintAvailable())) {
+    const t0 = Date.now();
+    const eRes = input.hooks?.runEslint
+      ? input.hooks.runEslint({ file: input.lead.path, source: targetSource.content, lead: input.lead })
+      : runEslintSecurityAnalysis({ file: input.lead.path, source: targetSource.content, timeoutMs: 15_000 });
+    if (eRes.status === "completed") {
+      addedFacts.push(...eRes.facts);
+      if (eRes.facts.length > 0) escalatedAdapters.push("eslint-security");
+      steps.push({ adapter: "eslint-security", attempted: true, reason: "ESLint JS/TS security linting pass", status: "executed", factsAdded: eRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
+    }
+  }
+
+  // 14. Java PMD security SAST escalation
+  if (!provedUnsat && language === "java" && targetSource && (input.hooks?.runPmd || isPmdAvailable())) {
+    const t0 = Date.now();
+    const pRes = input.hooks?.runPmd
+      ? input.hooks.runPmd({ file: input.lead.path, source: targetSource.content, lead: input.lead })
+      : runPmdJavaAnalysis({ file: input.lead.path, source: targetSource.content, allSources: input.sources, timeoutMs: 30_000 });
+    if (pRes.status === "completed") {
+      addedFacts.push(...pRes.facts);
+      if (pRes.facts.length > 0) escalatedAdapters.push("pmd");
+      steps.push({ adapter: "pmd", attempted: true, reason: "PMD Java security ruleset pass", status: "executed", factsAdded: pRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
+    }
+  }
+
+  // 15. Go Gosec security SAST escalation
+  if (!provedUnsat && language === "go" && targetSource && (input.hooks?.runGosec || isGosecAvailable())) {
+    const t0 = Date.now();
+    const gRes = input.hooks?.runGosec
+      ? input.hooks.runGosec({ file: input.lead.path, source: targetSource.content, lead: input.lead })
+      : runGosecGoAnalysis({ file: input.lead.path, source: targetSource.content, allSources: input.sources, timeoutMs: 25_000 });
+    if (gRes.status === "completed") {
+      addedFacts.push(...gRes.facts);
+      if (gRes.facts.length > 0) escalatedAdapters.push("gosec");
+      steps.push({ adapter: "gosec", attempted: true, reason: "Gosec Go security AST analysis", status: "executed", factsAdded: gRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
+    }
+  }
+
+  // 16. Cross-language OSV-Scanner dependency SCA escalation (when repositoryDir is supplied)
+  if (!provedUnsat && input.repositoryDir && (input.hooks?.runOsvScanner || isOsvScannerAvailable())) {
+    const t0 = Date.now();
+    const oRes = input.hooks?.runOsvScanner
+      ? input.hooks.runOsvScanner({ repositoryDir: input.repositoryDir, lead: input.lead })
+      : runOsvScannerAnalysis(input.repositoryDir, 25_000);
+    if (oRes.status === "completed") {
+      addedFacts.push(...oRes.facts);
+      if (oRes.facts.length > 0) escalatedAdapters.push("osv-scanner");
+      steps.push({ adapter: "osv-scanner", attempted: true, reason: "OSV-Scanner offline lockfile SCA pass", status: "executed", factsAdded: oRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
     }
   }
 

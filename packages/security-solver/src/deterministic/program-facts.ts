@@ -15,6 +15,11 @@ import { isAderynAvailable } from "./adapters/aderyn-adapter";
 import { isHalmosAvailable } from "./adapters/halmos-adapter";
 import { isEchidnaAvailable, isMedusaAvailable } from "./adapters/echidna-medusa-adapter";
 import { isSolhintAvailable } from "./adapters/solhint-adapter";
+import { multiLanguageSecurityFactsAdapter } from "./adapters/multi-language-security-analyzer";
+import { isBanditAvailable, isRuffAvailable } from "./adapters/bandit-adapter";
+import { isEslintAvailable } from "./adapters/eslint-security-adapter";
+import { isPmdAvailable, isSpotBugsAvailable } from "./adapters/java-sast-adapter";
+import { isGosecAvailable, isOsvScannerAvailable, isCargoAuditAvailable, isCertoraAvailable } from "./adapters/polyglot-sast-adapter";
 import { babelAstFactsAdapter } from "./adapters/babel-adapter";
 import { libCstFactsAdapter, isLibCstAvailable } from "./adapters/libcst-adapter";
 import { treeSitterFactsAdapter, isTreeSitterAvailable } from "./adapters/treesitter-adapter";
@@ -27,7 +32,7 @@ import { isSolidityValidationToolsAvailable } from "./adapters/solidity-validati
 import type { SourceSnapshot, StaticLeadHint } from "../controller-solidity-experiment-planner";
 import {canonicalElementaryAbiType} from "../solidity-abi-types";
 
-export type FactLanguage = "solidity" | "javascript" | "python" | "java" | "unknown";
+export type FactLanguage = "solidity" | "vyper" | "javascript" | "python" | "java" | "go" | "rust" | "c_cpp" | "unknown";
 
 export type ProgramSymbolKind =
   | "contract"
@@ -165,18 +170,18 @@ export interface ExternalToolAdapterSpec {
 }
 
 export const EXTERNAL_ADAPTER_CATALOG: readonly ExternalToolAdapterSpec[] = [
-  { id: "semgrep", name: "Semgrep", role: "Pattern & rule static lead scanning", license: "LGPL-2.1", languages: ["solidity", "javascript", "python", "java"], status: "integrated", probeCommand: ["semgrep", "--version"] },
+  { id: "semgrep", name: "Semgrep", role: "Pattern & rule static lead scanning", license: "LGPL-2.1", languages: ["solidity", "javascript", "python", "java", "go", "rust", "c_cpp"], status: "integrated", probeCommand: ["semgrep", "--version"] },
   { id: "slither", name: "Slither", role: "Bounded Solidity static & dataflow analysis", license: "AGPL-3.0", languages: ["solidity"], status: "integrated", probeCommand: ["slither", "--version"] },
   { id: "solidity-parser", name: "@solidity-parser/parser", role: "Solidity AST & symbol/guard extraction", license: "MIT", languages: ["solidity"], status: "integrated", probeNodeModule: "@solidity-parser/parser" },
   { id: "babel-parser", name: "@babel/parser", role: "JavaScript/TypeScript AST extraction", license: "MIT", languages: ["javascript"], status: "integrated", probeNodeModule: "@babel/parser" },
   { id: "fast-check", name: "fast-check", role: "JavaScript/TypeScript property-based testing", license: "MIT", languages: ["javascript"], status: "integrated", probeNodeModule: "fast-check" },
   { id: "libcst", name: "LibCST", role: "Python concrete syntax tree analysis", license: "MIT", languages: ["python"], status: "integrated", probeCommand: ["python3", "-c", "import libcst"] },
-  { id: "tree-sitter", name: "Tree-sitter", role: "Structural multi-language CST/AST analysis", license: "MIT", languages: ["solidity", "javascript", "python", "java"], status: "integrated", probeCommand: ["python3", "-c", "import tree_sitter"] },
+  { id: "tree-sitter", name: "Tree-sitter", role: "Structural multi-language CST/AST analysis", license: "MIT", languages: ["solidity", "vyper", "javascript", "python", "java", "go", "rust", "c_cpp"], status: "integrated", probeCommand: ["python3", "-c", "import tree_sitter"] },
   { id: "z3", name: "Z3", role: "SMT constraint solving for path & invariant feasibility", license: "MIT", languages: ["solidity", "javascript", "python", "java"], status: "integrated", probeCommand: ["python3", "-c", "import z3"] },
   { id: "foundry", name: "Foundry (forge)", role: "Solidity stateful fuzzing & invariant testing", license: "MIT/Apache-2.0", languages: ["solidity"], status: "integrated", probeCommand: ["forge", "--version"] },
   { id: "javaparser", name: "JavaParser", role: "Java AST parsing & symbol resolution", license: "Apache-2.0", languages: ["java"], status: "integrated", probeCommand: ["java", "-version"] },
   { id: "mythril", name: "Mythril", role: "EVM bytecode symbolic execution", license: "MIT", languages: ["solidity"], status: "integrated", probeCommand: ["myth", "version"] },
-  { id: "joern", name: "Joern", role: "Code property graphs & interprocedural taint", license: "Apache-2.0", languages: ["javascript", "python", "java"], status: "integrated", probeCommand: ["joern-parse", "--help"] },
+  { id: "joern", name: "Joern", role: "Code property graphs & interprocedural taint", license: "Apache-2.0", languages: ["javascript", "python", "java", "go", "c_cpp"], status: "integrated", probeCommand: ["joern-parse", "--help"] },
   { id: "solidity-validation-tools", name: "Solidity Validation Tools (solc-typed-ast, solidity-ast, upgrades-core, eth-scribble)", role: "Compiler-backed typed AST overload disambiguation, upgrade storage safety & Scribble instrumentation", license: "MIT/Apache-2.0", languages: ["solidity"], status: "integrated" },
   { id: "evm-bytecode-analyzer", name: "Built-In EVM Bytecode, Storage Layout & Multi-Era Solidity Analyzer", role: "Always-on 0.1.x-0.8.30+ EVM disassembly, selector clash, storage-slot, Yul assembly & DeFi vulnerability analysis", license: "MIT", languages: ["solidity"], status: "integrated" },
   { id: "aderyn", name: "Cyfrin Aderyn", role: "Rust Solidity AST static analyzer (compilation-independent)", license: "GPL-3.0", languages: ["solidity"], status: "integrated", probeCommand: ["aderyn", "--version"] },
@@ -184,6 +189,16 @@ export const EXTERNAL_ADAPTER_CATALOG: readonly ExternalToolAdapterSpec[] = [
   { id: "echidna", name: "Trail of Bits Echidna", role: "Stateful EVM property-based fuzzer", license: "AGPL-3.0", languages: ["solidity"], status: "integrated", probeCommand: ["echidna", "--version"] },
   { id: "medusa", name: "Crytic Medusa", role: "Parallel coverage-guided stateful EVM fuzzer", license: "AGPL-3.0", languages: ["solidity"], status: "integrated", probeCommand: ["medusa", "--version"] },
   { id: "solhint", name: "Solhint", role: "Solidity security linter across all eras", license: "MIT", languages: ["solidity"], status: "integrated", probeCommand: ["solhint", "--version"] },
+  { id: "certora", name: "Certora Prover", role: "Formal CVL specification verification for Solidity/EVM", license: "Proprietary/CLI", languages: ["solidity"], status: "integrated", probeCommand: ["certoraRun", "--version"] },
+  { id: "multi-language-analyzer", name: "Built-In Multi-Language Deep Security Analyzer", role: "Always-on offline SAST for JS/TS, Python, Java, Vyper, Rust/Solana, Go, and C/C++", license: "MIT", languages: ["javascript", "python", "java", "vyper", "rust", "go", "c_cpp"], status: "integrated" },
+  { id: "bandit", name: "Bandit", role: "Python security SAST scanner", license: "Apache-2.0", languages: ["python"], status: "integrated", probeCommand: ["bandit", "--version"] },
+  { id: "ruff", name: "Ruff Security", role: "High-speed Python security rules (flake8-bandit S-rules)", license: "MIT", languages: ["python"], status: "integrated", probeCommand: ["ruff", "--version"] },
+  { id: "eslint-security", name: "ESLint Security", role: "JavaScript/TypeScript security linting", license: "MIT", languages: ["javascript"], status: "integrated", probeCommand: ["eslint", "--version"] },
+  { id: "pmd", name: "PMD Java Security", role: "Java static security analysis ruleset", license: "BSD-4-Clause", languages: ["java"], status: "integrated", probeCommand: ["pmd", "--version"] },
+  { id: "spotbugs", name: "SpotBugs / FindSecBugs", role: "Java bytecode security static analysis", license: "LGPL-2.1", languages: ["java"], status: "integrated", probeCommand: ["spotbugs", "-version"] },
+  { id: "gosec", name: "Gosec", role: "Go AST security analyzer", license: "Apache-2.0", languages: ["go"], status: "integrated", probeCommand: ["gosec", "-version"] },
+  { id: "cargo-audit", name: "Cargo Audit", role: "Rust crate advisory & security vulnerability scanner", license: "MIT/Apache-2.0", languages: ["rust"], status: "integrated", probeCommand: ["cargo-audit", "audit", "--version"] },
+  { id: "osv-scanner", name: "OSV-Scanner", role: "Cross-language lockfile & dependency vulnerability scanner", license: "Apache-2.0", languages: ["javascript", "python", "java", "go", "rust"], status: "integrated", probeCommand: ["osv-scanner", "--version"] },
 ];
 
 export interface AdapterAvailability {
@@ -220,6 +235,26 @@ export function detectAvailableAdapters(): AdapterAvailability[] {
       availableOnHost = isMedusaAvailable();
     } else if (spec.id === "solhint") {
       availableOnHost = isSolhintAvailable();
+    } else if (spec.id === "certora") {
+      availableOnHost = isCertoraAvailable();
+    } else if (spec.id === "multi-language-analyzer") {
+      availableOnHost = true;
+    } else if (spec.id === "bandit") {
+      availableOnHost = isBanditAvailable();
+    } else if (spec.id === "ruff") {
+      availableOnHost = isRuffAvailable();
+    } else if (spec.id === "eslint-security") {
+      availableOnHost = isEslintAvailable();
+    } else if (spec.id === "pmd") {
+      availableOnHost = isPmdAvailable();
+    } else if (spec.id === "spotbugs") {
+      availableOnHost = isSpotBugsAvailable();
+    } else if (spec.id === "gosec") {
+      availableOnHost = isGosecAvailable();
+    } else if (spec.id === "cargo-audit") {
+      availableOnHost = isCargoAuditAvailable();
+    } else if (spec.id === "osv-scanner") {
+      availableOnHost = isOsvScannerAvailable();
     } else if (spec.probeCommand) {
       const root = process.env.PROJECT_ROOT || process.cwd();
       let cmd = spec.probeCommand[0];
@@ -258,9 +293,13 @@ export function detectAvailableAdapters(): AdapterAvailability[] {
 export function detectLanguage(filePath: string): FactLanguage {
   const lower = filePath.toLowerCase();
   if (lower.endsWith(".sol")) return "solidity";
+  if (lower.endsWith(".vy")) return "vyper";
   if (/\.(?:js|mjs|cjs|ts|tsx|jsx)$/.test(lower)) return "javascript";
   if (lower.endsWith(".py")) return "python";
   if (lower.endsWith(".java")) return "java";
+  if (lower.endsWith(".go")) return "go";
+  if (lower.endsWith(".rs")) return "rust";
+  if (/\.(?:c|h|cc|cpp|cxx|hpp|hh)$/.test(lower)) return "c_cpp";
   return "unknown";
 }
 
@@ -1253,7 +1292,7 @@ export const javaStructuralFactsAdapter: ProgramFactsAdapter = {
 
 export const staticLeadsFactsAdapter: ProgramFactsAdapter = {
   name: "static-leads",
-  languages: ["solidity", "javascript", "python", "java"],
+  languages: ["solidity", "vyper", "javascript", "python", "java", "go", "rust", "c_cpp"],
   license: "MIT",
   role: "Normalizes Semgrep and Slither static scanner leads into common ProgramFacts",
   extract(input: AdapterExtractionInput): AdapterExtractionResult {
@@ -1284,6 +1323,7 @@ export const staticLeadsFactsAdapter: ProgramFactsAdapter = {
 export const DEFAULT_FACTS_ADAPTERS: readonly ProgramFactsAdapter[] = [
   solidityAstFactsAdapter,
   evmBytecodeFactsAdapter,
+  multiLanguageSecurityFactsAdapter,
   babelAstFactsAdapter,
   javascriptStructuralFactsAdapter,
   pythonStructuralFactsAdapter,
@@ -1302,6 +1342,7 @@ export function createHostFactsAdapters(forceRefresh = false): readonly ProgramF
   const list: ProgramFactsAdapter[] = [
     solidityAstFactsAdapter,
     evmBytecodeFactsAdapter,
+    multiLanguageSecurityFactsAdapter,
     babelAstFactsAdapter,
     staticLeadsFactsAdapter,
   ];

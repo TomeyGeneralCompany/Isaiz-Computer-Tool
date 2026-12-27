@@ -42,6 +42,12 @@ function mapLibcstFactKind(rawKind: string, detail: string): { kind: ProgramFact
   if (low.includes("html") || low.includes("template") || low.includes("mark_safe") || low.includes("markup")) {
     return { kind: "sink_html", severity: "high" };
   }
+  if (low.includes("path") || low.includes("zipslip") || low.includes("send_file") || low.includes("extractall")) {
+    return { kind: "sink_path", severity: "high" };
+  }
+  if (low.includes("ssrf") || low.includes("xxe") || low.includes("weak md5") || low.includes("weak sha-1")) {
+    return { kind: "static_finding", severity: "high" };
+  }
   return { kind: "sink_command", severity: "critical" };
 }
 

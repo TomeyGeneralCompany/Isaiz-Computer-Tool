@@ -29,9 +29,23 @@ public class JavaParserFacts {
         Map.entry("executeQuery", "SQL statement query sink"),
         Map.entry("executeUpdate", "SQL statement update sink"),
         Map.entry("execute", "SQL/command execute sink"),
+        Map.entry("createStatement", "Unparameterized JDBC Statement SQL sink"),
         Map.entry("readObject", "Unsafe Java deserialization sink"),
+        Map.entry("readUnshared", "Unsafe Java deserialization sink"),
+        Map.entry("fromXML", "XStream XML deserialization sink"),
+        Map.entry("enableDefaultTyping", "Jackson polymorphic deserialization sink"),
+        Map.entry("activateDefaultTyping", "Jackson polymorphic deserialization sink"),
+        Map.entry("lookup", "JNDI lookup injection sink"),
+        Map.entry("parseExpression", "SpEL expression injection sink"),
+        Map.entry("getValue", "Expression language evaluation sink"),
         Map.entry("eval", "Dynamic script evaluation sink"),
+        Map.entry("forName", "Dynamic reflection class-loading sink"),
+        Map.entry("openConnection", "Outbound URL SSRF sink"),
+        Map.entry("openStream", "Outbound URL SSRF sink"),
         Map.entry("readString", "Filesystem read sink"),
+        Map.entry("readAllBytes", "Filesystem read sink"),
+        Map.entry("newDocumentBuilder", "XML XXE parser sink"),
+        Map.entry("newSAXParser", "XML XXE parser sink"),
         Map.entry("newInstance", "XML/reflection factory instantiation sink")
     );
 

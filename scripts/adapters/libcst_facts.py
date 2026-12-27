@@ -53,6 +53,20 @@ DANGEROUS_SINKS = {
     "execute": ("dangerous_sink", "Database SQL execute sink"),
     "executemany": ("dangerous_sink", "Database SQL executemany sink"),
     "raw": ("dangerous_sink", "Raw SQL query sink"),
+    "shelve.open": ("dangerous_sink", "Unsafe shelve pickle deserialization"),
+    "jsonpickle.decode": ("dangerous_sink", "Unsafe jsonpickle deserialization"),
+    "dill.loads": ("dangerous_sink", "Unsafe dill deserialization"),
+    "jinja2.Template": ("dangerous_sink", "Server-side Jinja2 template injection sink"),
+    "xml.etree.ElementTree.fromstring": ("dangerous_sink", "Potential XXE XML parsing sink"),
+    "xml.etree.ElementTree.parse": ("dangerous_sink", "Potential XXE XML parsing sink"),
+    "lxml.etree.fromstring": ("dangerous_sink", "Potential XXE lxml parsing sink"),
+    "requests.get": ("dangerous_sink", "Outbound HTTP SSRF sink"),
+    "requests.post": ("dangerous_sink", "Outbound HTTP SSRF sink"),
+    "urllib.request.urlopen": ("dangerous_sink", "Outbound urllib SSRF sink"),
+    "extractall": ("dangerous_sink", "Archive extraction path traversal (ZipSlip/TarSlip) sink"),
+    "send_file": ("dangerous_sink", "Filesystem path download sink"),
+    "hashlib.md5": ("dangerous_sink", "Weak MD5 cryptographic hash"),
+    "hashlib.sha1": ("dangerous_sink", "Weak SHA-1 cryptographic hash"),
 }
 
 

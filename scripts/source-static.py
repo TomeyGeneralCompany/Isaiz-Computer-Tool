@@ -323,7 +323,7 @@ def analyze(repository, engine, target=None, targets=None):
             if not name:
                 continue
             path = repository / name
-            if path.suffix not in ('.py', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.java', '.sol'):
+            if path.suffix.lower() not in ('.py', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.java', '.sol', '.vy', '.go', '.rs', '.c', '.h', '.cc', '.cpp', '.cxx', '.hpp', '.hh'):
                 continue
             if path.is_symlink() or not path.resolve().is_relative_to(repository) or not path.is_file():
                 continue

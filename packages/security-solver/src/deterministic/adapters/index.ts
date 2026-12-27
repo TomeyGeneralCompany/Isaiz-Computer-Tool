@@ -114,3 +114,60 @@ export {
   type SolhintLintRequest,
   type SolhintLintResult,
 } from "./solhint-adapter";
+export {
+  multiLanguageSecurityFactsAdapter,
+  analyzeSourceFileMultiLanguage,
+  analyzeJavaScriptDeep,
+  analyzePythonDeep,
+  analyzeJavaDeep,
+  analyzeVyperDeep,
+  analyzeRustDeep,
+  analyzeGoDeep,
+  analyzeCCppDeep,
+} from "./multi-language-security-analyzer";
+export {
+  banditBinary,
+  ruffBinary,
+  isBanditAvailable,
+  isRuffAvailable,
+  parseBanditJsonOutput,
+  parseRuffJsonOutput,
+  runBanditPythonAnalysis,
+  runRuffPythonSecurityAnalysis,
+  type PythonSastRequest,
+  type PythonSastResult,
+} from "./bandit-adapter";
+export {
+  eslintBinary,
+  isEslintAvailable,
+  parseEslintJsonOutput,
+  runEslintSecurityAnalysis,
+  type EslintSecurityRequest,
+  type EslintSecurityResult,
+} from "./eslint-security-adapter";
+export {
+  pmdBinary,
+  spotbugsBinary,
+  isPmdAvailable,
+  isSpotBugsAvailable,
+  parsePmdJsonOutput,
+  parseSpotBugsXmlOutput,
+  runPmdJavaAnalysis,
+  type JavaSastRequest,
+  type JavaSastResult,
+} from "./java-sast-adapter";
+export {
+  gosecBinary,
+  osvScannerBinary,
+  cargoAuditBinary,
+  certoraBinary,
+  isGosecAvailable,
+  isOsvScannerAvailable,
+  isCargoAuditAvailable,
+  isCertoraAvailable,
+  parseGosecJsonOutput,
+  parseCargoAuditJsonOutput,
+  parseOsvScannerJsonOutput,
+  runGosecGoAnalysis,
+  runOsvScannerAnalysis,
+} from "./polyglot-sast-adapter";
