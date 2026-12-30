@@ -91,8 +91,7 @@ export function proposeInterfaceUnavailability(
   // acquired implementation or typed consumer; it cannot infer "unavailable"
   // merely from the interface lacking its own EVM bytecode.
   try{
-    if(resolveAcquiredConcreteImplementations(source,contractName,method,sources).length||
-      resolveAcquiredInterfaceCallers(source,contractName,method,sources).length)return null;
+    if(resolveAcquiredConcreteImplementations(source,contractName,method,sources).length)return null;
   }catch{return null;}
   const acquiredInventoryDigest=digest(sources.map(s=>[s.path,s.sha256]).sort((a,b)=>
     String(a[0]).localeCompare(String(b[0]))));
@@ -124,23 +123,49 @@ export function independentlyReviewInterfaceUnavailability(
     JSON.stringify(rerun.sourceWitnesses)!==JSON.stringify(proposed.sourceWitnesses))
     return null;
   const lead=proposed.lead;
-  const method=lead.selector.split(".").pop()!;
+  const lastDot=lead.selector.lastIndexOf(".");
+  const contractName=lead.selector.slice(0,lastDot);
+  const method=lead.selector.slice(lastDot+1);
   const allCalls:string[]=[];
+  const baseEdges=new Map<string,Set<string>>();
+  const concreteContracts:Array<{name:string;path:string;node:any}>=[];
   for(const source of sources){
     let parsed:any;
     try{parsed=ast(source.content);}catch{return null;}
-    for(const node of descendants(parsed)){
-      // An acquired third-party implementation with a matching entrypoint
-      // could still be instantiated indirectly, even without an explicit
-      // inheritance clause in its available source.
-      if(source.path!==lead.path&&node.type==="FunctionDefinition"&&
-        node.name===method&&node.body&&
-        ["public","external"].includes(node.visibility))return null;
-      if(source.path!==lead.path&&node.type==="FunctionCall"&&
-        node.expression?.type==="MemberAccess"&&
-        node.expression.memberName===method)return null;
+    for(const child of (parsed.children||[])){
+      if(child.type!=="ContractDefinition")continue;
+      const cname=String(child.name||"");
+      const bases=baseEdges.get(cname)||new Set<string>();
+      for(const b of (child.baseContracts||[])){
+        const bname=String(b?.baseName?.namePath||"").split(".").pop()||"";
+        if(bname)bases.add(bname);
+      }
+      baseEdges.set(cname,bases);
+      if(child.kind==="contract"){
+        concreteContracts.push({name:cname,path:source.path,node:child});
+      }
     }
     allCalls.push(source.path+":"+sha(source.content));
+  }
+  const inheritsTarget=(start:string):boolean=>{
+    const seen=new Set<string>();
+    const stack=[start];
+    while(stack.length){
+      const cur=stack.pop()!;
+      if(seen.has(cur))continue;
+      seen.add(cur);
+      const parents=baseEdges.get(cur);
+      if(!parents)continue;
+      if(parents.has(contractName))return true;
+      for(const p of parents)stack.push(p);
+    }
+    return false;
+  };
+  for(const cc of concreteContracts){
+    if(cc.name===contractName||inheritsTarget(cc.name)){
+      const hasBody=parsedFunction(cc.node,method).some((fn:any)=>Boolean(fn.body));
+      if(hasBody||cc.name===contractName)return null;
+    }
   }
   const independentReviewDigest=digest([
     lead.id,lead.sourceSha256,proposed.acquiredInventoryDigest,

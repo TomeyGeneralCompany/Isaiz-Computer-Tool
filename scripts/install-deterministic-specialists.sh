@@ -88,6 +88,11 @@ setup_foundry() {
   "$ROOT/bin/forge" --version
 }
 setup_mythril() {
+  if [[ -x "$ROOT/mythril/bin/myth" ]] && "$ROOT/mythril/bin/myth" version >/dev/null 2>&1; then
+    echo "$ROOT/mythril/bin/myth" > "$ROOT/mythril-path.txt"
+    echo "[SPECIALIST_CACHED] mythril already verified"
+    return 0
+  fi
   local py=python3.10
   command -v "$py" >/dev/null 2>&1 || py=python3
   "$py" -m venv "$ROOT/mythril"
@@ -97,6 +102,10 @@ setup_mythril() {
   echo "$ROOT/mythril/bin/myth" > "$ROOT/mythril-path.txt"
 }
 setup_joern() {
+  if [[ -x "$ROOT/bin/joern-parse" ]] && "$ROOT/bin/joern-parse" --help >/dev/null 2>&1; then
+    echo "[SPECIALIST_CACHED] joern already verified"
+    return 0
+  fi
   local version="v4.0.687" base="https://github.com/joernio/joern/releases/download/v4.0.687"
   local zip="$ROOT/downloads/joern-cli-linux-x86_64.zip"
   fetch "$base/joern-cli-linux-x86_64.zip" "$zip"
@@ -219,7 +228,7 @@ attempt javaparser setup_javaparser
 attempt foundry setup_foundry
 attempt solhint setup_solhint
 attempt eslint setup_eslint
-if [[ "$MODE" == "full" || "$MODE" == "solidity" ]]; then
+if [[ "$MODE" == "core" || "$MODE" == "full" || "$MODE" == "solidity" ]]; then
   attempt aderyn setup_aderyn
   attempt halmos setup_halmos
   attempt echidna setup_echidna
@@ -233,7 +242,7 @@ if [[ "$MODE" == "full" || "$MODE" == "polyglot" ]]; then
   attempt joern setup_joern
 fi
 if [[ "$MODE" == "core" ]]; then
-  echo "[SPECIALIST_SKIPPED] aderyn,halmos,echidna,medusa,mythril,pmd,gosec,osv-scanner,joern (mode=core; pass --solidity, --polyglot, or --full to install)"
+  echo "[SPECIALIST_SKIPPED] pmd,gosec,osv-scanner,joern (mode=core includes Solidity specialists; pass --polyglot or --full for Java/Go/CPG extras)"
 fi
 export MYTHRIL_BIN="$ROOT/mythril/bin/myth"
 export JOERN_HOME="$(cat "$ROOT/joern-path.txt" 2>/dev/null || echo "$ROOT/joern")"
@@ -249,6 +258,9 @@ export LOTUS_PYTHON="$ROOT/python/bin/python3"
   printf 'export HALMOS_BIN=%q\n' "$ROOT/bin/halmos"
   printf 'export ECHIDNA_BIN=%q\n' "$ROOT/bin/echidna"
   printf 'export MEDUSA_BIN=%q\n' "$ROOT/bin/medusa"
+  printf 'export FORGE_BIN=%q\n' "$ROOT/bin/forge"
+  printf 'export ANVIL_BIN=%q\n' "$ROOT/bin/anvil"
+  printf 'export CAST_BIN=%q\n' "$ROOT/bin/cast"
   printf 'export SOLHINT_BIN=%q\n' "$ROOT/bin/solhint"
   printf 'export BANDIT_BIN=%q\n' "$ROOT/bin/bandit"
   printf 'export RUFF_BIN=%q\n' "$ROOT/bin/ruff"
@@ -258,6 +270,32 @@ export LOTUS_PYTHON="$ROOT/python/bin/python3"
   printf 'export OSV_SCANNER_BIN=%q\n' "$ROOT/bin/osv-scanner"
   printf 'export VYPER_BIN=%q\n' "$ROOT/bin/vyper"
 } > "$ROOT/env.sh"
+if [[ -n "${GITHUB_PATH:-}" ]]; then
+  printf "%s\n%s\n%s\n" "$ROOT/bin" "$ROOT/python/bin" "$HOME/.foundry/bin" >> "$GITHUB_PATH"
+fi
+if [[ -n "${GITHUB_ENV:-}" ]]; then
+  {
+    printf "MYTHRIL_BIN=%s\n" "$MYTHRIL_BIN"
+    printf "JOERN_HOME=%s\n" "$JOERN_HOME"
+    printf "JAVAPARSER_JAR=%s\n" "$JAVAPARSER_JAR"
+    printf "LOTUS_PYTHON=%s\n" "$LOTUS_PYTHON"
+    printf "ADERYN_BIN=%s\n" "$ROOT/bin/aderyn"
+    printf "HALMOS_BIN=%s\n" "$ROOT/bin/halmos"
+    printf "ECHIDNA_BIN=%s\n" "$ROOT/bin/echidna"
+    printf "MEDUSA_BIN=%s\n" "$ROOT/bin/medusa"
+    printf "FORGE_BIN=%s\n" "$ROOT/bin/forge"
+    printf "ANVIL_BIN=%s\n" "$ROOT/bin/anvil"
+    printf "CAST_BIN=%s\n" "$ROOT/bin/cast"
+    printf "SOLHINT_BIN=%s\n" "$ROOT/bin/solhint"
+    printf "BANDIT_BIN=%s\n" "$ROOT/bin/bandit"
+    printf "RUFF_BIN=%s\n" "$ROOT/bin/ruff"
+    printf "ESLINT_BIN=%s\n" "$ROOT/bin/eslint"
+    printf "PMD_BIN=%s\n" "$ROOT/bin/pmd"
+    printf "GOSEC_BIN=%s\n" "$ROOT/bin/gosec"
+    printf "OSV_SCANNER_BIN=%s\n" "$ROOT/bin/osv-scanner"
+    printf "VYPER_BIN=%s\n" "$ROOT/bin/vyper"
+  } >> "$GITHUB_ENV"
+fi
 echo "[SPECIALIST_VERSIONS]"
 python3 -m pip freeze 2>/dev/null | grep -E '^(libcst|z3-solver|tree-sitter)' || true
 "$ROOT/bin/forge" --version 2>/dev/null || true

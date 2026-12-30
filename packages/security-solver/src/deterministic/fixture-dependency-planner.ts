@@ -660,6 +660,8 @@ export function resolveAcquiredConcreteImplementations(
     const inherited=entry.node.baseContracts||[],parents=basesOf(entry);
     for(let i=0;i<inherited.length;i++){
       const possibilities=parents[i]||[];
+      const baseName=String(inherited[i]?.baseName?.namePath||"");
+      if(possibilities.length===0&&baseName&&hasCanonicalPackageBase(entry,baseName))continue;
       if(possibilities.length!==1){targetInvalid=true;continue;}
       visitTarget(possibilities[0],nextAncestors);
     }

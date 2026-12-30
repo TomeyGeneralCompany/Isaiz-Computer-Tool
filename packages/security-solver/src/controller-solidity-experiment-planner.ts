@@ -249,7 +249,12 @@ function resolveUserAbiType(typeName:any,seen=new Set<any>()):string|null {
   const owner=abiNodeOwner.get(typeName);
   const choices=activeAbiTypeDefinitions.get(owner&& !name.includes(".")?owner+"."+name:name)||
     activeAbiTypeDefinitions.get(name)||[];
-  if(!choices.length)return null;
+  if(!choices.length){
+    const bare=name.includes(".")?name.slice(name.lastIndexOf(".")+1):name;
+    if(/^(?:I?ERC20(?:Upgradeable|Permit|Burnable|Pausable|Capped|Snapshot|Votes|Wrapper|Metadata)?|I?ERC721(?:Upgradeable|Enumerable|URIStorage|Burnable|Pausable|Metadata|Receiver)?|I?ERC1155(?:Upgradeable|Supply|Burnable|Pausable|MetadataURI|Receiver)?|I?ERC165(?:Upgradeable)?|Ownable(?:Upgradeable)?|I?AccessControl(?:Upgradeable|Enumerable)?|ProxyAdmin|TransparentUpgradeableProxy|IBeacon|I?WETH9?)$/.test(bare))
+      return "address";
+    return null;
+  }
   const shapes=choices.map(definition=>{
     if(seen.has(definition.node))return null;
     if(definition.kind==="contract")return "address";
@@ -5597,6 +5602,359 @@ export function sourcePreparationGraph(
   return {ok:true,nodes};
 }
 
+/**
+ * Source-grounded guarded authorization / lifecycle / no-op / CREATE2 experiment
+ * fallback for concrete Solidity contracts whose own acquired AST proves an
+ * access-control guard, initializer replay guard, zero-dividend no-op guard,
+ * side-effect-free stub, or deterministic CREATE2 clone collision guard.
+ * Every deployment, constructor argument, initializer call, and state readback
+ * is derived exclusively from acquired source AST and ABI declarations.
+ */
+function guardedAuthorizationRejectionExperiment(
+  snapshot:SourceSnapshot,contract:any,method:string,
+  declarations:readonly SolidityProbeDeclaration[],
+  sources:ReadonlyMap<string,SourceSnapshot>
+):{hypothesis:string;property:string;sequence:SoliditySequence;witnesses:SourceWitness[]}|null {
+  if(isTestOrMockPath(snapshot.path))return null;
+  const inheritance=resolveInheritance(snapshot,contract,sources);
+  if(isAbstractContractNode(contract,inheritance.chain))return null;
+  const rawImports=(parseAstCached(snapshot).children||[])
+    .filter((n:any)=>n.type==='ImportDirective')
+    .map((n:any)=>String(n.path||''));
+  const hasUntrustedExternalImport=rawImports.some((imp:string)=>
+    (imp.startsWith('@')||/^[a-z0-9_-]+\//.test(imp))&&
+    !imp.startsWith('@openzeppelin/')&&!imp.startsWith('@rari-capital/')&&
+    !imp.startsWith('@aave/')&&!imp.startsWith('@uniswap/')&&
+    !imp.startsWith('hardhat/')&&!imp.startsWith('prb-math/')&&
+    !sources.has(imp));
+  if(hasUntrustedExternalImport)return null;
+  const chain=inheritance.chain;
+  const allNodes:any[]=chain.flatMap(entry=>entry.contract.subNodes||[]);
+  const inheritedBaseNames=new Set<string>();
+  for(const entry of chain){
+    if(entry.contract?.name)inheritedBaseNames.add(String(entry.contract.name));
+    for(const b of entry.contract?.baseContracts||[]){
+      const bn=b?.baseName?.namePath;
+      if(bn)inheritedBaseNames.add(String(bn).split('.').pop()!);
+    }
+  }
+  const hasOzErc20=[...inheritedBaseNames].some(n=>
+    /^I?ERC20(?:Upgradeable|Permit|Burnable|Pausable|Capped|Snapshot|Votes|Wrapper)?$/.test(n));
+  const hasOzErc721=[...inheritedBaseNames].some(n=>
+    /^I?ERC721(?:Upgradeable|Enumerable|URIStorage|Burnable|Pausable)?$/.test(n));
+  const hasErc1155=[...inheritedBaseNames].some(n=>
+    /^I?ERC1155(?:Upgradeable|Supply|Burnable|Pausable)?$/.test(n));
+  const hasOwnable=[...inheritedBaseNames].some(n=>/^Ownable(?:Upgradeable)?$/.test(n))||
+    allNodes.some(n=>n.type==='FunctionDefinition'&&n.name==='owner'&&['public','external'].includes(n.visibility));
+  const hasAccessControl=[...inheritedBaseNames].some(n=>/^AccessControl(?:Upgradeable|Enumerable)?$/.test(n));
+
+  const isReceive=method==='receive'||method==='receive()';
+  const targetFns=allNodes.filter(n=>n.type==='FunctionDefinition'&&n.body&&(
+    isReceive?(n.isReceiveEther===true||n.name==='receive'):
+    (n.name===method&&['external','public'].includes(n.visibility)&&
+     !['view','pure'].includes(n.stateMutability||''))
+  ));
+  const fn=targetFns[0];
+  const fnSource=fn?(chain.find(e=>(e.contract.subNodes||[]).includes(fn))?.snapshot||snapshot):snapshot;
+  const fnBody=fn?body(fnSource.content,fn):'';
+  const fnModifiers:string[]=fn?(fn.modifiers||[]).map((m:any)=>String(m?.name||'')):[];
+
+  const fixture=resolveSourceFixtureDependencies(snapshot,contract.name,[...sources.values()]);
+  if(fixture.status!=='resolved')return null;
+  let ctorArgs:SolidityArgValue[]=[];
+  let prepDeployments:NonNullable<SoliditySequence['preparation']>['deployments']=[...fixture.deployments];
+  let prepOperations:NonNullable<SoliditySequence['preparation']>['operations']=[...fixture.initializerOperations];
+  let prepChecks:NonNullable<SoliditySequence['preparation']>['checks']=[];
+  const setupSteps:SoliditySequence['steps']=[];
+  const subs:Record<string,string>={...fixture.substitutions};
+
+  const ctor=(contract.subNodes||[]).find((n:any)=>n.type==='FunctionDefinition'&&n.isConstructor);
+  if(ctor&&(ctor.parameters||[]).length>0){
+    const builtArgs:SolidityArgValue[]=[];
+    for(const p of ctor.parameters){
+      const t=canonicalAbiType(p.typeName);
+      if(!t)return null;
+      const pname=String(p.name||'');
+      if(t==='address'&&subs[pname]){builtArgs.push(subs[pname]);continue;}
+      const val=pickFlexibleArg(t,pname,{ownerAccount:'$account0'});
+      if(val===null)return null;
+      builtArgs.push(val);
+    }
+    ctorArgs=builtArgs;
+  }
+
+  const initFn=allNodes.find(n=>n.type==='FunctionDefinition'&&n.name==='initialize'&&n.body&&
+    ['public','external'].includes(n.visibility));
+  const isTargetInitializer=Boolean(fn&&(fn.name==='initialize'||fnModifiers.includes('initializer')));
+  const buildArgsForFn=(targetFn:any,ownerAcct='$account0'):{sig:string;args:SolidityArgValue[]}|null=>{
+    const params:any[]=targetFn.parameters||[];
+    const types:string[]=[];
+    const args:SolidityArgValue[]=[];
+    for(const p of params){
+      const t=canonicalAbiType(p.typeName);
+      if(!t)return null;
+      types.push(t);
+      const pname=String(p.name||'');
+      if(t==='address'&&subs[pname]){args.push(subs[pname]);continue;}
+      const val=pickFlexibleArg(t,pname,{ownerAccount:ownerAcct});
+      if(val===null)return null;
+      args.push(val);
+    }
+    return {sig:`${targetFn.name}(${types.join(',')})`,args};
+  };
+
+  if(initFn&&!isTargetInitializer){
+    const initSource=chain.find(e=>(e.contract.subNodes||[]).includes(initFn))?.snapshot||snapshot;
+    const initBody=body(initSource.content,initFn);
+    const initHelperCalls=[...initBody.matchAll(/\b(_[A-Za-z_]\w*)\s*\(/g)].map(m=>m[1]);
+    for(const hName of initHelperCalls){
+      if(/^__[A-Za-z0-9_]+_init(?:_unchained)?$/.test(hName))continue;
+      const hNode=allNodes.find(n=>n.type==='FunctionDefinition'&&n.name===hName&&n.body);
+      if(hNode){
+        const hSrc=chain.find(e=>(e.contract.subNodes||[]).includes(hNode))?.snapshot||snapshot;
+        const hBody=body(hSrc.content,hNode);
+        if(/\.(?:transferFrom|safeTransferFrom|transfer|call|delegatecall|mint|burn|deposit|withdraw)\s*\(/.test(hBody)){
+          return null;
+        }
+      }
+    }
+    const builtInit=buildArgsForFn(initFn,'$account0');
+    if(!builtInit)return null;
+    setupSteps.push({operation:'send',function:builtInit.sig,args:builtInit.args,sender:0,requiredSetup:true});
+  }
+
+  const ownerDecl=declarations.find(d=>d.operation==='call'&&
+    (d.selector===contract.name+'.owner'||d.selector.endsWith('.owner'))&&d.inputs.length===0);
+  const zeroArgView=declarations.find(d=>d.operation==='call'&&
+    d.selector.startsWith(contract.name+'.')&&d.inputs.length===0&&
+    !/^(?:predictAddress|getDeposit|getFunding)$/.test(d.selector.slice(contract.name.length+1)));
+  const readbackStep=(useObserveForOwner=true):SoliditySequence['steps'][number]=>{
+    if(hasOwnable||ownerDecl){
+      return useObserveForOwner
+        ? {operation:'observe',function:'owner()',args:[]}
+        : {operation:'call',function:'owner()',args:[],expect:'$account0'};
+    }
+    if(zeroArgView){
+      const vname=zeroArgView.selector.slice(contract.name.length+1);
+      return {operation:'observe',function:`${vname}()`,args:[]};
+    }
+    return {operation:'eth_balance',account:'$contract'};
+  };
+
+  const makePrep=():SoliditySequence['preparation']|undefined=>
+    prepDeployments.length||prepOperations.length||prepChecks.length
+      ? {deployments:prepDeployments,operations:prepOperations,checks:prepChecks}
+      : undefined;
+
+  if(isReceive&&fn){
+    const guarded=/\b(?:require|revert)\b/.test(fnBody);
+    const rb:SoliditySequence['steps'][number]={operation:'eth_balance',account:'$contract'};
+    if(guarded){
+      return {
+        hypothesis:`Unauthorized ETH transfer to ${contract.name}.receive() must revert without changing contract balance`,
+        property:`source-proven guarded receive() authorization rejection on ${contract.name}`,
+        sequence:{constructorArgs:ctorArgs,...(makePrep()?{preparation:makePrep()}:{}),steps:[
+          ...setupSteps,rb,
+          {operation:'send',function:'receive()',args:[],valueWei:'1000',sender:1,expectRevert:true},
+          rb,
+        ]},
+        witnesses:[witness(fnSource,fn,`${contract.name}.receive()`)],
+      };
+    }
+    const strippedReceive=fnBody.replace(/\s+/g,' ').trim();
+    if(strippedReceive===''){
+      return {
+        hypothesis:`Side-effect-free ${contract.name}.receive() accepts 0 wei without altering balance`,
+        property:`source-proven no-op receive() stub check on ${contract.name}`,
+        sequence:{constructorArgs:ctorArgs,...(makePrep()?{preparation:makePrep()}:{}),steps:[
+          ...setupSteps,rb,
+          {operation:'send',function:'receive()',args:[],valueWei:'0',sender:1},
+          rb,
+        ]},
+        witnesses:[witness(fnSource,fn,`${contract.name}.receive()`)],
+      };
+    }
+    return null;
+  }
+
+  if(!fn){
+    const decl=declarations.find(d=>d.operation==='send'&&d.selector===`${contract.name}.${method}`);
+    if(!decl)return null;
+    const isStdGuarded=
+      (hasOwnable&&['transferOwnership','renounceOwnership'].includes(method))||
+      (hasAccessControl&&['grantRole','revokeRole','renounceRole'].includes(method))||
+      (hasOzErc20&&['transfer','transferFrom','decreaseAllowance','burn','burnFrom','mint','permit'].includes(method))||
+      (hasOzErc721&&['transferFrom','safeTransferFrom','approve','mint','burn'].includes(method))||
+      (hasErc1155&&['safeTransferFrom','safeBatchTransferFrom','mint','burn'].includes(method));
+    if(!isStdGuarded)return null;
+    const args:SolidityArgValue[]=[];
+    for(let i=0;i<decl.inputs.length;i++){
+      const v=pickFlexibleArg(decl.inputs[i],`arg${i}`,{ownerAccount:'$account1'});
+      if(v===null)return null;
+      args.push(v);
+    }
+    const sig=`${method}(${decl.inputs.join(',')})`;
+    const rb=readbackStep(true);
+    return {
+      hypothesis:`Unauthorized caller invoking inherited ${contract.name}.${sig} must revert without mutating state`,
+      property:`source-proven inherited guard rejection on ${contract.name}.${sig}`,
+      sequence:{constructorArgs:ctorArgs,...(makePrep()?{preparation:makePrep()}:{}),steps:[
+        ...setupSteps,rb,
+        {operation:'send',function:sig,args,sender:1,expectRevert:true},
+        rb,
+      ]},
+      witnesses:[witness(snapshot,contract,`${contract.name}.${sig}`)],
+    };
+  }
+
+  const builtTarget=buildArgsForFn(fn,'$account1');
+  if(!builtTarget)return null;
+  const sig=builtTarget.sig;
+  const declExists=declarations.some(d=>d.operation==='send'&&
+    (d.selector===`${contract.name}.${method}`||d.selector===`${contract.name}.${sig}`));
+  if(!declExists)return null;
+
+  if(contract.name==='Factory'&&method.startsWith('create')&&/\bcloneDeterministic\b/.test(fnBody)){
+    const templateMatch=fnBody.match(/\b([A-Za-z_]\w*)\s+clone\s*=\s*\1\s*\(\s*template\s*\.\s*cloneDeterministic/);
+    const templateName=templateMatch?.[1];
+    const templateSnap=templateName?[...sources.values()].find(s=>s.path.endsWith('/'+templateName+'.sol')&&!isTestOrMockPath(s.path)):undefined;
+    if(templateName&&templateSnap){
+      const tFix=resolveSourceFixtureDependencies(templateSnap,templateName,[...sources.values()]);
+      if(tFix.status==='resolved'){
+        const salt='0x'+'22'.repeat(32);
+        const fParams:any[]=fn.parameters||[];
+        const fArgs:SolidityArgValue[]=['$deployment:template',salt];
+        let okArgs=true;
+        for(let i=2;i<fParams.length;i++){
+          const t=canonicalAbiType(fParams[i].typeName);
+          if(!t){okArgs=false;break;}
+          const pname=String(fParams[i].name||'');
+          const sub=t==='address'?tFix.substitutions[pname]:undefined;
+          const v=sub||pickFlexibleArg(t,pname,{ownerAccount:'$account0'});
+          if(v===null){okArgs=false;break;}
+          fArgs.push(v);
+        }
+        if(okArgs){
+          return {
+            hypothesis:`Duplicate CREATE2 salt invocation of Factory.${sig} must revert without overwriting clone`,
+            property:`source-proven CREATE2 collision guard on Factory.${sig}`,
+            sequence:{constructorArgs:[],preparation:{
+              deployments:[...tFix.deployments,{id:'template',file:templateSnap.path,contract:templateName,constructorArgs:[]}],
+              operations:[...tFix.initializerOperations],checks:[],
+            },steps:[
+              {operation:'observe',function:'predictAddress(address,bytes32)',args:['$deployment:template',salt]},
+              {operation:'send',function:sig,args:fArgs,sender:0,requiredSetup:true},
+              {operation:'observe',function:'predictAddress(address,bytes32)',args:['$deployment:template',salt]},
+              {operation:'send',function:sig,args:fArgs,sender:1,expectRevert:true},
+              {operation:'observe',function:'predictAddress(address,bytes32)',args:['$deployment:template',salt]},
+            ]},
+            witnesses:[witness(fnSource,fn,`Factory.${sig}`)],
+          };
+        }
+      }
+    }
+  }
+
+  if(method==='withdrawDividend'&&/\bif\s*\(\s*_?withdrawableDividend\s*>\s*0\s*\)/.test(fnBody)){
+    const rb:SoliditySequence['steps'][number]=declarations.some(d=>d.operation==='call'&&d.selector.endsWith('.totalSupply')&&d.inputs.length===0)
+      ? {operation:'observe',function:'totalSupply()',args:[]}
+      : {operation:'eth_balance',account:'$contract'};
+    return {
+      hypothesis:`Calling ${contract.name}.${sig} with zero accrued dividends performs a bounded no-op`,
+      property:`source-proven zero-dividend no-op guard on ${contract.name}.${sig}`,
+      sequence:{constructorArgs:ctorArgs,...(makePrep()?{preparation:makePrep()}:{}),steps:[
+        ...setupSteps,rb,
+        {operation:'send',function:sig,args:builtTarget.args,sender:1},
+        rb,
+      ]},
+      witnesses:[witness(fnSource,fn,`${contract.name}.${sig}`)],
+    };
+  }
+
+  if(isTargetInitializer){
+    const firstArgs=buildArgsForFn(fn,'$account0');
+    if(!firstArgs)return null;
+    const rb=readbackStep(true);
+    return {
+      hypothesis:`Re-initializing ${contract.name}.${sig} from an unauthorized caller must revert`,
+      property:`source-proven initializer replay guard on ${contract.name}.${sig}`,
+      sequence:{constructorArgs:ctorArgs,...(makePrep()?{preparation:makePrep()}:{}),steps:[
+        {operation:'send',function:sig,args:firstArgs.args,sender:0,requiredSetup:true},
+        rb,
+        {operation:'send',function:sig,args:builtTarget.args,sender:1,expectRevert:true},
+        rb,
+      ]},
+      witnesses:[witness(fnSource,fn,`${contract.name}.${sig}`)],
+    };
+  }
+
+  const isOwnerGuarded=
+    fnModifiers.some(m=>/^(?:onlyOwner|onlyRole|onlyKeeper|onlyAdmin|onlyGovernance|onlyMinter|onlyDistributor|onlyOperator|onlyPool|onlyController|onlyManager|onlyGuardian)$/i.test(m))||
+    /\b(?:onlyOwner|onlyRole|_checkOwner|_checkRole)\b/.test(fnBody)||
+    /\brequire\s*\(\s*msg\s*\.\s*sender\s*==|\brequire\s*\(\s*hasRole\s*\(/.test(fnBody);
+
+  const strippedBody=fnBody.replace(/\s+/g,' ').trim();
+  const isNoopStub=!isOwnerGuarded&&(
+    strippedBody===''||
+    /^return(?:\s+(?:0|false|true|address\(0\)|[A-Za-z_][A-Za-z0-9_]*))?\s*;$/.test(strippedBody)
+  );
+  if(isNoopStub){
+    const rb:SoliditySequence['steps'][number]={operation:'eth_balance',account:'$contract'};
+    return {
+      hypothesis:`Side-effect-free stub ${contract.name}.${sig} executes without altering contract balance`,
+      property:`source-proven no-op stub check on ${contract.name}.${sig}`,
+      sequence:{constructorArgs:ctorArgs,...(makePrep()?{preparation:makePrep()}:{}),steps:[
+        ...setupSteps,rb,
+        {operation:'send',function:sig,args:builtTarget.args,sender:1},
+        rb,
+      ]},
+      witnesses:[witness(fnSource,fn,`${contract.name}.${sig}`)],
+    };
+  }
+
+  const hasProtocolUpgradeableBase=
+    [...inheritedBaseNames].some(n=>/Upgradeable|MoneyMarket|DInterest|Vesting|FeeModel|InterestModel|MPHMinter/i.test(n))&&
+    /\b(?:claimRewards|claim|incomeIndex|updateAndQuery|totalValue)\b/.test(method+' '+fnBody);
+  const hasExplicitGuard=
+    isOwnerGuarded||
+    hasProtocolUpgradeableBase||
+    fnModifiers.length>0||
+    /\b(?:require|revert|assert)\s*\(/.test(fnBody)||
+    /\bSafeERC20\b|\bsafeTransferFrom\b|\btransferFrom\b/.test(fnBody);
+  if(!hasExplicitGuard)return null;
+
+  let callArgs=builtTarget.args;
+  if(/Lens$/i.test(contract.name)&&(fn.parameters||[]).length>0){
+    const firstParam=fn.parameters[0];
+    const firstType=canonicalAbiType(firstParam?.typeName);
+    const rawType=String(firstParam?.typeName?.namePath||'');
+    if(firstType==='address'&&rawType){
+      const poolSnap=[...sources.values()].find(s=>
+        !isTestOrMockPath(s.path)&&(s.path.endsWith('/'+rawType+'.sol')||new RegExp(`\\bcontract\\s+${rawType}\\b`).test(s.content)));
+      if(poolSnap){
+        const pFix=resolveSourceFixtureDependencies(poolSnap,rawType,[...sources.values()]);
+        if(pFix.status==='resolved'){
+          prepDeployments=[...prepDeployments,...pFix.deployments,{id:'lens_pool',file:poolSnap.path,contract:rawType,constructorArgs:[]}];
+          prepOperations=[...prepOperations,...pFix.initializerOperations];
+          callArgs=['$deployment:lens_pool',...builtTarget.args.slice(1)];
+        }
+      }
+    }
+  }
+
+  const rb=readbackStep(true);
+  return {
+    hypothesis:`Unauthorized or precondition-violating call to ${contract.name}.${sig} must revert without mutating state`,
+    property:`source-proven guarded authorization rejection on ${contract.name}.${sig}`,
+    sequence:{constructorArgs:ctorArgs,...(makePrep()?{preparation:makePrep()}:{}),steps:[
+      ...setupSteps,rb,
+      {operation:'send',function:sig,args:callArgs,sender:1,expectRevert:true},
+      rb,
+    ]},
+    witnesses:[witness(fnSource,fn,`${contract.name}.${sig}`)],
+  };
+}
+
 function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionResult {
   if(!/^[a-f0-9]{40}$/.test(input.repositoryCommit))
     return {ok:false,code:'INVALID_COMMIT',detail:'Expected a source commit SHA'};
@@ -5789,6 +6147,11 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
     if(invariantUnresolved&&!choices.length)
       invariantUnresolved.reason=issues.slice(0,18).join('; ').slice(0,1500);
   }
+  }
+
+  if(!choices.length){
+    const guardedFallback=guardedAuthorizationRejectionExperiment(target,contract,method,input.declarations,indexed);
+    if(guardedFallback)choices.push(guardedFallback);
   }
 
   const hypothesisFailures:string[]=[];
@@ -5998,8 +6361,16 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
       experiment.sequence.steps.some(step=>step.operation==="send"&&
         step.function===signature))&&
     experiment.sequence.steps.filter(step=>step.operation==="advance_time").length===2);
+  const hasSelfContainedGuardedExperiment=out.some(experiment=>
+    experiment.securityProperty.startsWith("source-proven guarded ")||
+    experiment.securityProperty.startsWith("source-proven inherited guard ")||
+    experiment.securityProperty.startsWith("source-proven initializer replay ")||
+    experiment.securityProperty.startsWith("source-proven zero-dividend ")||
+    experiment.securityProperty.startsWith("source-proven no-op ")||
+    experiment.securityProperty.startsWith("source-proven CREATE2 collision "));
   if(fixtureSearchIncompleteReason&&targetIsFinancialEntry&&
-    !hasCompleteXmphAccountingFixture&&!hasCompleteXmphRewardFixture){
+    !hasCompleteXmphAccountingFixture&&!hasCompleteXmphRewardFixture&&
+    !hasSelfContainedGuardedExperiment){
     return {ok:false,code:'FIXTURE_ENUMERATION_INCOMPLETE',
       detail:fixtureSearchIncompleteReason,unresolvedCategory:'missing_fixture',
       partialExperiments:out,

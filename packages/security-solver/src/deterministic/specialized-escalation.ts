@@ -143,6 +143,14 @@ export interface EscalationCacheEntry {
 
 export type EscalationCache = Map<string, EscalationCacheEntry>;
 
+// Module-level per-file caches keyed by `${path}|${sha256}` so file-scoped
+// static analyzers run once per Solidity source file instead of redundantly on
+// every function lead in the same file. Bypassed when custom test hooks are passed.
+const solidityValidationFileCache = new Map<string, { compiled: boolean; facts: ProgramFact[]; error?: string }>();
+const aderynFileCache = new Map<string, { status: string; facts: ProgramFact[]; error?: string }>();
+const solhintFileCache = new Map<string, { status: string; facts: ProgramFact[]; error?: string }>();
+const mythrilFileCache = new Map<string, { status: string; facts: ProgramFact[]; error?: string }>();
+
 export interface SpecializedEscalationHooks {
   runZ3?: (input: {
     file: string;
@@ -736,6 +744,12 @@ export function runClosedLoopLeadAnalysis(input: ClosedLoopLeadInput): ClosedLoo
   const needsDeeper =
     initialDecision.action === "defer_lead" ||
     initialDecision.matchedHypotheses.some((h) => h.disposition === "needs_deeper_analysis");
+  const highPrioritySolidity =
+    language === "solidity" &&
+    (needsDeeper ||
+      initialDecision.action === "assess_lead" ||
+      initialDecision.matchedHypotheses.some((h) => h.priority >= 70));
+  const fileCacheKey = targetSource ? `${input.lead.path}|${targetSource.sha256}` : "";
 
   const maxEscalations = Math.max(1, Math.min(input.maxEscalations ?? 3, 5));
   let escalationsRun = 0;
@@ -995,7 +1009,7 @@ export function runClosedLoopLeadAnalysis(input: ClosedLoopLeadInput): ClosedLoo
     !provedUnsat &&
     language === "solidity" &&
     targetSource &&
-    (needsDeeper || recommended.has("mythril"))
+    (needsDeeper || recommended.has("mythril") || highPrioritySolidity)
   ) {
     if (!input.hooks?.runMythril && !isMythrilAvailable()) {
       steps.push({
@@ -1021,20 +1035,26 @@ export function runClosedLoopLeadAnalysis(input: ClosedLoopLeadInput): ClosedLoo
     } else {
       escalationsRun++;
       const t0 = Date.now();
-      const mythRes = input.hooks?.runMythril
-        ? input.hooks.runMythril({
-            file: input.lead.path,
-            contractSource: targetSource.content,
-            lead: input.lead,
-          })
-        : runMythrilSymbolicAnalysis({
-            file: input.lead.path,
-            contractSource: targetSource.content,
-            allSources: input.sources,
-            executionTimeoutSec: 15,
-            maxDepth: 12,
-            timeoutMs: 30_000,
-          });
+      let mythRes: { status: string; facts: ProgramFact[]; error?: string };
+      if (input.hooks?.runMythril) {
+        mythRes = input.hooks.runMythril({
+          file: input.lead.path,
+          contractSource: targetSource.content,
+          lead: input.lead,
+        });
+      } else if (fileCacheKey && mythrilFileCache.has(fileCacheKey)) {
+        mythRes = mythrilFileCache.get(fileCacheKey)!;
+      } else {
+        mythRes = runMythrilSymbolicAnalysis({
+          file: input.lead.path,
+          contractSource: targetSource.content,
+          allSources: input.sources,
+          executionTimeoutSec: 12,
+          maxDepth: 10,
+          timeoutMs: 25_000,
+        });
+        if (fileCacheKey) mythrilFileCache.set(fileCacheKey, mythRes);
+      }
       const elapsedMs = Date.now() - t0;
       if (mythRes.status === "completed") {
         const normalizedFacts = mythRes.facts.map((f) => ({
@@ -1074,7 +1094,7 @@ export function runClosedLoopLeadAnalysis(input: ClosedLoopLeadInput): ClosedLoo
     !provedUnsat &&
     language === "solidity" &&
     targetSource &&
-    (needsDeeper || recommended.has("foundry"))
+    (needsDeeper || recommended.has("foundry") || highPrioritySolidity)
   ) {
     if (!input.hooks?.runFoundry && !isFoundryAvailable()) {
       steps.push({
@@ -1204,73 +1224,94 @@ export function runClosedLoopLeadAnalysis(input: ClosedLoopLeadInput): ClosedLoo
   // 6. Solidity Validation Tools (solc-typed-ast + @openzeppelin/upgrades-core)
   if (!provedUnsat && language === "solidity" && targetSource && isSolidityValidationToolsAvailable()) {
     const t0 = Date.now();
-    const valRes = inspectSoliditySourceWithValidationTools({
-      filePath: input.lead.path,
-      sourceContent: targetSource.content,
-      allSources: input.sources,
-    });
-    const valFacts: ProgramFact[] = [];
-    for (const rep of valRes.upgradeSafetyReports || []) {
-      if (!rep.ok) {
-        valFacts.push({
-          id: `oz-upgrade-${input.lead.path}-${rep.contract}`,
-          kind: "static_finding",
-          language: "solidity",
-          file: input.lead.path,
-          line: 1,
-          symbol: rep.contract,
-          severity: "high",
-          adapter: "solidity-validation-tools",
-          detail: `[openzeppelin-upgrades-core] Upgrade safety violation in ${rep.contract}: ${rep.explanation}`,
-          metadata: { contract: rep.contract, compilerVersion: valRes.compilerVersion },
-        });
+    let cachedVal = fileCacheKey ? solidityValidationFileCache.get(fileCacheKey) : undefined;
+    if (!cachedVal) {
+      const valRes = inspectSoliditySourceWithValidationTools({
+        filePath: input.lead.path,
+        sourceContent: targetSource.content,
+        allSources: input.sources,
+      });
+      const valFacts: ProgramFact[] = [];
+      for (const rep of valRes.upgradeSafetyReports || []) {
+        if (!rep.ok) {
+          valFacts.push({
+            id: `oz-upgrade-${input.lead.path}-${rep.contract}`,
+            kind: "static_finding",
+            language: "solidity",
+            file: input.lead.path,
+            line: 1,
+            symbol: rep.contract,
+            severity: "high",
+            adapter: "solidity-validation-tools",
+            detail: `[openzeppelin-upgrades-core] Upgrade safety violation in ${rep.contract}: ${rep.explanation}`,
+            metadata: { contract: rep.contract, compilerVersion: valRes.compilerVersion },
+          });
+        }
       }
+      cachedVal = { compiled: Boolean(valRes.compiled), facts: valFacts, error: valRes.error };
+      if (fileCacheKey) solidityValidationFileCache.set(fileCacheKey, cachedVal);
     }
-    if (valFacts.length > 0) {
-      addedFacts.push(...valFacts);
+    if (cachedVal.facts.length > 0) {
+      addedFacts.push(...cachedVal.facts);
       escalatedAdapters.push("solidity-validation-tools");
     }
     steps.push({
       adapter: "solidity-validation-tools",
       attempted: true,
       reason: "Compiler-backed typed AST & OpenZeppelin upgrade-safety check",
-      status: valRes.compiled ? "executed" : "skipped",
-      factsAdded: valFacts.length,
+      status: cachedVal.compiled ? "executed" : "skipped",
+      factsAdded: cachedVal.facts.length,
       edgesAdded: 0,
       elapsedMs: Date.now() - t0,
-      detail: valRes.error,
+      detail: cachedVal.error,
     });
   }
 
-  // 7. Cyfrin Aderyn Rust AST static analysis
-  if (!provedUnsat && language === "solidity" && targetSource && (needsDeeper || Boolean(input.hooks?.runAderyn)) && (input.hooks?.runAderyn || isAderynAvailable())) {
+  // 7. Cyfrin Aderyn Rust AST static analysis (runs on ALL Solidity leads, cached per file)
+  if (!provedUnsat && language === "solidity" && targetSource && (input.hooks?.runAderyn || isAderynAvailable())) {
     const t0 = Date.now();
-    const adRes = input.hooks?.runAderyn
-      ? input.hooks.runAderyn({ file: input.lead.path, contractSource: targetSource.content, lead: input.lead })
-      : runAderynSolidityAnalysis({ file: input.lead.path, source: targetSource.content, allSources: input.sources, timeoutMs: 45_000 });
+    let adRes: { status: string; facts: ProgramFact[]; error?: string };
+    if (input.hooks?.runAderyn) {
+      adRes = input.hooks.runAderyn({ file: input.lead.path, contractSource: targetSource.content, lead: input.lead });
+    } else if (fileCacheKey && aderynFileCache.has(fileCacheKey)) {
+      adRes = aderynFileCache.get(fileCacheKey)!;
+    } else {
+      adRes = runAderynSolidityAnalysis({ file: input.lead.path, source: targetSource.content, allSources: input.sources, timeoutMs: 25_000 });
+      if (fileCacheKey) aderynFileCache.set(fileCacheKey, adRes);
+    }
     if (adRes.status === "completed") {
       const relevant = adRes.facts.filter((f) => f.severity === "high" || f.severity === "medium");
       addedFacts.push(...relevant);
       if (relevant.length > 0) escalatedAdapters.push("aderyn");
       steps.push({ adapter: "aderyn", attempted: true, reason: "Cyfrin Aderyn Rust Solidity AST detector pass", status: "executed", factsAdded: relevant.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
+    } else {
+      steps.push({ adapter: "aderyn", attempted: adRes.status !== "unavailable", reason: "Cyfrin Aderyn Rust Solidity AST detector pass", status: adRes.status === "unavailable" ? "unavailable" : "error", factsAdded: 0, edgesAdded: 0, elapsedMs: Date.now() - t0, detail: adRes.error });
     }
   }
 
-  // 8. Solhint security linting
-  if (!provedUnsat && language === "solidity" && targetSource && (needsDeeper || Boolean(input.hooks?.runSolhint)) && (input.hooks?.runSolhint || isSolhintAvailable())) {
+  // 8. Solhint security linting (runs on ALL Solidity leads, cached per file)
+  if (!provedUnsat && language === "solidity" && targetSource && (input.hooks?.runSolhint || isSolhintAvailable())) {
     const t0 = Date.now();
-    const shRes = input.hooks?.runSolhint
-      ? input.hooks.runSolhint({ file: input.lead.path, contractSource: targetSource.content, lead: input.lead })
-      : runSolhintSecurityLint({ file: input.lead.path, source: targetSource.content, timeoutMs: 15_000 });
+    let shRes: { status: string; facts: ProgramFact[]; error?: string };
+    if (input.hooks?.runSolhint) {
+      shRes = input.hooks.runSolhint({ file: input.lead.path, contractSource: targetSource.content, lead: input.lead });
+    } else if (fileCacheKey && solhintFileCache.has(fileCacheKey)) {
+      shRes = solhintFileCache.get(fileCacheKey)!;
+    } else {
+      shRes = runSolhintSecurityLint({ file: input.lead.path, source: targetSource.content, timeoutMs: 12_000 });
+      if (fileCacheKey) solhintFileCache.set(fileCacheKey, shRes);
+    }
     if (shRes.status === "completed") {
       addedFacts.push(...shRes.facts);
       if (shRes.facts.length > 0) escalatedAdapters.push("solhint");
       steps.push({ adapter: "solhint", attempted: true, reason: "Solhint security linting pass", status: "executed", factsAdded: shRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
+    } else {
+      steps.push({ adapter: "solhint", attempted: shRes.status !== "unavailable", reason: "Solhint security linting pass", status: shRes.status === "unavailable" ? "unavailable" : "error", factsAdded: 0, edgesAdded: 0, elapsedMs: Date.now() - t0, detail: shRes.error });
     }
   }
 
   // 9. a16z Halmos symbolic EVM verification
-  if (!provedUnsat && language === "solidity" && targetSource && (needsDeeper || Boolean(input.hooks?.runHalmos)) && (input.hooks?.runHalmos || isHalmosAvailable())) {
+  if (!provedUnsat && language === "solidity" && targetSource && (needsDeeper || highPrioritySolidity || Boolean(input.hooks?.runHalmos)) && (input.hooks?.runHalmos || isHalmosAvailable())) {
     const t0 = Date.now();
     if (input.hooks?.runHalmos) {
       const hRes = input.hooks.runHalmos({ file: input.lead.path, contractSource: targetSource.content, lead: input.lead });

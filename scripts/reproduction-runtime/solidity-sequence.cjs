@@ -488,6 +488,42 @@ async function runSequence(artifact, sequence, transport, preparationArtifacts={
       if(!step.deploymentId)await prepareTransfer(step);
       const targetContract=step.deploymentId ? deployed.get(step.deploymentId).contract : contract;
       const depMeta=step.deploymentId ? {deploymentId:step.deploymentId} : {};
+      if(step.operation==='send' && step.function==='receive()') {
+        const hasReceive = Array.isArray(linkedTarget.abi) && linkedTarget.abi.some(f => f && f.type === 'receive');
+        if(!step.deploymentId && !hasReceive) throw new Error('receive() is not declared in the compiled acquired-source ABI');
+        const targetAddr = step.deploymentId ? deployed.get(step.deploymentId).address : address;
+        const senderIdx = step.sender ?? 0;
+        let receipt;
+        try {
+          const tx = await signers[senderIdx].sendTransaction({
+            to: targetAddr,
+            value: BigInt(step.valueWei || '0'),
+            gasLimit: 500000,
+          });
+          receipt = await tx.wait();
+        } catch (err) {
+          const reverted = true;
+          const expectedRevert = Boolean(step.expectRevert);
+          steps.push({
+            operation:'send',...depMeta,function:'receive()',sender:senderIdx,
+            args:[],valueWei:String(step.valueWei||'0'),reverted,gasUsed:'0',
+            receipt:null,actualEvents:[],expectedEvents:[],eventsPassed:true,
+            passed:expectedRevert===reverted,
+            ...(expectedRevert?{}:{error:String(err && err.message ? err.message : err).slice(0,240)}),
+          });
+          continue;
+        }
+        const reverted = Number(receipt.status) === 0;
+        const expectedRevert = Boolean(step.expectRevert);
+        steps.push({
+          operation:'send',...depMeta,function:'receive()',sender:senderIdx,
+          args:[],valueWei:String(step.valueWei||'0'),reverted,
+          gasUsed:String(receipt.gasUsed||0),receipt:receiptEvidence(receipt),
+          actualEvents:[],expectedEvents:[],eventsPassed:true,
+          passed:expectedRevert===reverted,
+        });
+        continue;
+      }
       const fn=targetContract.connect(signers[step.sender??0]).getFunction(step.function);
       const fragment=fn.fragment;
       const args=step.args.map(resolve);
