@@ -531,9 +531,40 @@ export class AnalysisProgressStore {
         }
       }
     }
+    const canSupersedeReason=(reason:string):boolean=>{
+      if(/UNKNOWN_ASSERTION\((?:no_supported_property|missing_observable_state)\)/.test(reason))return true;
+      if(reason==="source_grounded_falsifier_missing"||reason==="source_abi_declarations_missing"||reason==="analysis_result_missing")return true;
+      if(/^(?:HYPOTHESIS_CONSTRUCTION_UNSUPPORTED|HYPOTHESIS_CONSTRUCTION_INCOMPLETE|NO_SUPPORTED_PROPERTY)\b/.test(reason))return true;
+      if(/^(?:constructed_but_not_scheduled|foundry_property_replay_error):/.test(reason))return true;
+      if(/UNKNOWN_ASSERTION\(missing_fixture\)/.test(reason)){
+        return resolvedAbstractFixture || !/abstract and cannot be instantiated directly/.test(reason);
+      }
+      if(!resolvedAbstractFixture && /^(?:unresolved_external_call|unresolved_call|ambiguous_call):/.test(reason))return true;
+      return false;
+    };
+    const applySupersession=()=>{
+      for(const p of record.properties)if(maySupersedePriorBlockers &&
+        p.id!==targetPropertyId &&
+        p.state==="prerequisites_pending" &&
+        p.unresolvedPrerequisites.length>0 &&
+        p.unresolvedPrerequisites.every(canSupersedeReason))
+        p.supersededBy=targetPropertyId;
+      record.properties=record.properties.filter(p=>!p.id.endsWith(":needs_property"));
+      const successful=new Set(record.properties.filter(p=>p.state==="test_completed").map(p=>p.id));
+      record.properties=record.properties.filter(p=>!(p.supersededBy&&successful.has(p.supersededBy)));
+      this.pruneSubsumedWitnesslessProperties(record);
+    };
     if(existing){
       if(existing.experimentIds.includes(experimentId)){
         if(!wasScheduled)record.experimentIds.push(experimentId);
+        if(existing.unresolvedPrerequisites.length===0){
+          existing.state=existing.experimentIds.every(id=>this.hasValidEvidence(record,id))&&
+            this.hasValidWitnesses(record,existing.sourceWitnesses)?
+            "test_completed":"test_constructed";
+          applySupersession();
+        }
+        record.lifecycle=this.isConclusive(record)?"experiment_completed":
+          record.properties.some(p=>p.state==="prerequisites_pending")?"dependencies_pending":"experiment_pending";
         return;
       }
       const inconclusive=(record.inconclusiveAttempts||[]).filter(a=>
@@ -550,7 +581,10 @@ export class AnalysisProgressStore {
         existing.state=existing.unresolvedPrerequisites.length?
           "prerequisites_pending":"test_constructed";
         if(!wasScheduled)record.experimentIds.push(experimentId);
+        if(existing.unresolvedPrerequisites.length===0)applySupersession();
         record.lifecycle=existing.unresolvedPrerequisites.length?
+          "dependencies_pending":this.isConclusive(record)?
+          "experiment_completed":record.properties.some(p=>p.state==="prerequisites_pending")?
           "dependencies_pending":"experiment_pending";
         return;
       }
@@ -568,24 +602,12 @@ export class AnalysisProgressStore {
         existing.state=existing.experimentIds.every(id=>this.hasValidEvidence(record,id))&&
           this.hasValidWitnesses(record,existing.sourceWitnesses)?
           "test_completed":"test_constructed";
+        applySupersession();
       }
       record.lifecycle=this.isConclusive(record)?"experiment_completed":
-        existing.state==="prerequisites_pending"?"dependencies_pending":"experiment_pending";
+        record.properties.some(p=>p.state==="prerequisites_pending")?"dependencies_pending":"experiment_pending";
       return;
     }
-    // Only a missing-property/missing-observable refusal may be superseded
-    // by an executable property with verified source witnesses. External calls,
-    // ambiguous dependencies and unrelated prerequisites remain unresolved.
-    for(const p of record.properties)if(maySupersedePriorBlockers &&
-      p.state==="prerequisites_pending" &&
-      p.unresolvedPrerequisites.length>0 &&
-      p.unresolvedPrerequisites.every(reason=>
-        /UNKNOWN_ASSERTION\((?:no_supported_property|missing_observable_state)\)/.test(reason)||
-        reason==="source_grounded_falsifier_missing"||
-        (resolvedAbstractFixture&&/UNKNOWN_ASSERTION\(missing_fixture\)/.test(reason)&&
-          /abstract and cannot be instantiated directly/.test(reason))))
-      p.supersededBy=targetPropertyId;
-    record.properties=record.properties.filter(p=>!p.id.endsWith(":needs_property"));
     const evidence=(record.experimentEvidence||[]).find(x=>x.experimentId===experimentId&&
       x.leadId===record.id&&x.sourceCommit===record.sourceCommit&&
       x.sourceSha256===record.sourceSha256&&
@@ -594,9 +616,7 @@ export class AnalysisProgressStore {
     record.properties.push({id:targetPropertyId,state:evidence?"test_completed":"test_constructed",
       sourceWitnesses:witnesses,unresolvedPrerequisites:[],experimentIds:[experimentId]});
     if(!wasScheduled)record.experimentIds.push(experimentId);
-    const successful=new Set(record.properties.filter(p=>p.state==="test_completed").map(p=>p.id));
-    record.properties=record.properties.filter(p=>!(p.supersededBy&&successful.has(p.supersededBy)));
-    this.pruneSubsumedWitnesslessProperties(record);
+    applySupersession();
     record.lifecycle=this.isConclusive(record)?"experiment_completed":
       record.properties.some(p=>p.state==="prerequisites_pending")?"dependencies_pending":"experiment_pending";
   }

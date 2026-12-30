@@ -347,7 +347,7 @@ export function evaluateDeterministicAnalysisTurn(
     skippedReason = "missing_declarations";
   } else {
     constructionAttempted = true;
-    const constructed = constructSolidityExperiments({
+    let constructed = constructSolidityExperiments({
       repositoryCommit: input.repositoryCommit || "",
       targetPath: input.activeLead.path,
       targetSelector: input.activeLead.selector,
@@ -357,8 +357,34 @@ export function evaluateDeterministicAnalysisTurn(
       staticLeads: input.staticLeads,
       hypotheses: decision.matchedHypotheses,
     });
+    if (
+      decision.matchedHypotheses.length > 0 &&
+      !constructed.ok &&
+      (constructed.code === "HYPOTHESIS_CONSTRUCTION_UNSUPPORTED" ||
+        constructed.code === "HYPOTHESIS_CONSTRUCTION_INCOMPLETE")
+    ) {
+      const fallback = constructSolidityExperiments({
+        repositoryCommit: input.repositoryCommit || "",
+        targetPath: input.activeLead.path,
+        targetSelector: input.activeLead.selector,
+        sources: input.sources,
+        declarations: input.declarations,
+        skipLegacy: false,
+        staticLeads: input.staticLeads,
+      });
+      if (fallback.ok && fallback.experiments.length > 0) {
+        constructed = fallback;
+      }
+    }
     const constructedExperiments=constructed.ok?constructed.experiments:
       constructed.partialExperiments||[];
+    if (constructed.ok && constructedExperiments.length > 0) {
+      for (let i = unresolvedReasons.length - 1; i >= 0; i--) {
+        if (/^(?:unresolved_external_call|unresolved_call|ambiguous_call):/.test(unresolvedReasons[i])) {
+          unresolvedReasons.splice(i, 1);
+        }
+      }
+    }
     if(!constructed.ok){
       const cat = constructed.unresolvedCategory ? `(${constructed.unresolvedCategory})` : "";
       const detail = `${constructed.code}${cat}: ${constructed.detail}`;

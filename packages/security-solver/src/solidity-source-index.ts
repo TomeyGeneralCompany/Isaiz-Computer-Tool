@@ -97,11 +97,51 @@ export class SoliditySourceIndex {
   /** Exact source declaration check for model-proposed Contract.function targets.
    * This is navigation validation, not a claim that the method is executable. */
   async hasFunction(path:string,selector:string):Promise<boolean> {
-    const unit=await new SoliditySourceIndex(this.root,this.signal).load(path);
+    const scope=new SoliditySourceIndex(this.root,this.signal);
+    const unit=await scope.load(path);
+    const dot=selector.indexOf('.');
+    const baseSelector=dot>=0&&selector.includes('(')?selector.slice(0,selector.indexOf('(')):selector;
+    const matchesMember=(ownerName:string,member:any):boolean=>{
+      if(member.type!=='FunctionDefinition')return false;
+      const fn=member as FunctionDefinition;
+      const lbl=label(fn);
+      if(selector===ownerName+'.'+lbl || baseSelector===ownerName+'.'+lbl)return true;
+      if((fn as any).isReceiveEther && (selector===ownerName+'.receive' || selector===ownerName+'.receive()'))return true;
+      return false;
+    };
     for(const node of unit.ast.children) {
       if(node.type!=='ContractDefinition')continue;
       for(const member of node.subNodes) {
-        if(member.type==='FunctionDefinition' && selector===node.name+'.'+label(member as FunctionDefinition))return true;
+        if(matchesMember(node.name,member))return true;
+      }
+    }
+    if(dot>0) {
+      const targetContractName=selector.slice(0,dot);
+      let graphUnit:Unit|null=null;
+      try { graphUnit=await new SoliditySourceIndex(this.root,this.signal).graph(path); } catch {}
+      if(graphUnit) {
+        const ownerNode=graphUnit.ast.children.find((n:any)=>n.type==='ContractDefinition'&&n.name===targetContractName) as ContractDefinition|undefined;
+        if(ownerNode) {
+          const seen=new Set<string>();
+          const stack:Definition[]=[{unit:graphUnit,contract:ownerNode}];
+          while(stack.length) {
+            const cur=stack.pop()!;
+            const key=cur.unit.path+':'+cur.contract.name;
+            if(seen.has(key))continue;
+            seen.add(key);
+            for(const member of cur.contract.subNodes) {
+              if(member.type!=='FunctionDefinition')continue;
+              const fn=member as FunctionDefinition;
+              const vis=String(fn.visibility||'default');
+              if(cur.contract!==ownerNode && !fn.isConstructor && !['public','external'].includes(vis) && !(fn as any).isReceiveEther)continue;
+              if(matchesMember(ownerNode.name,member))return true;
+            }
+            for(const base of cur.contract.baseContracts||[]) {
+              const found=this.resolveBase(cur.unit,base.baseName.namePath);
+              if(found)stack.push(found);
+            }
+          }
+        }
       }
     }
     return false;

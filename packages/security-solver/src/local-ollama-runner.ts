@@ -650,8 +650,9 @@ export async function runLocalAudit(
         await analysisProgressStore.save();
         constructed=constructFixtureSlice();
       }
-      if(leadHypotheses.length>0&&!constructed.ok&&constructed.code==="HYPOTHESIS_CONSTRUCTION_UNSUPPORTED"){
-        constructed=constructFixtureSlice(record.fixtureSearchCheckpoint,false);
+      if(leadHypotheses.length>0&&!constructed.ok&&(constructed.code==="HYPOTHESIS_CONSTRUCTION_UNSUPPORTED"||constructed.code==="HYPOTHESIS_CONSTRUCTION_INCOMPLETE")){
+        const fallbackConstructed=constructFixtureSlice(record.fixtureSearchCheckpoint,false);
+        if(fallbackConstructed.ok&&fallbackConstructed.experiments.length>0)constructed=fallbackConstructed;
       }
       const resumedFixtureExperiments:PreparedSecurityExperiment[]=[];
       let priorFixtureCheckpoint=record.fixtureSearchCheckpoint?.checksum;
@@ -772,12 +773,13 @@ export async function runLocalAudit(
               declarations:implMenu,staticLeads:limits.staticLeads||[],
               ...(concreteHyps.length>0?{hypotheses:concreteHyps}:{}),
             });
-            if(concreteHyps.length>0&&!candidate.ok&&candidate.code==="HYPOTHESIS_CONSTRUCTION_UNSUPPORTED"){
-              candidate=constructSolidityExperiments({
+            if(concreteHyps.length>0&&!candidate.ok&&(candidate.code==="HYPOTHESIS_CONSTRUCTION_UNSUPPORTED"||candidate.code==="HYPOTHESIS_CONSTRUCTION_INCOMPLETE")){
+              const fallbackCandidate=constructSolidityExperiments({
                 repositoryCommit:lead.sourceCommit,targetPath:target.path,
                 targetSelector:target.selector,sources:repairSources,
                 declarations:implMenu,staticLeads:limits.staticLeads||[],
               });
+              if(fallbackCandidate.ok&&fallbackCandidate.experiments.length>0)candidate=fallbackCandidate;
             }
             if(candidate.ok)successful.push(candidate);
             else {
@@ -858,7 +860,8 @@ export async function runLocalAudit(
         const plan={action:"plan_probe" as const,path:exp.path,query:exp.selector,
           answer:"solidity_sequence",hypothesis:exp.hypothesis,sequence:exp.sequence};
         const preexisting=stagedPlans.find(x=>x.plan.path===plan.path &&
-          x.plan.query===plan.query && x.plan.answer===plan.answer);
+          x.plan.query===plan.query && x.plan.answer===plan.answer &&
+          (!x.plan.sequence || JSON.stringify(x.plan.sequence)===JSON.stringify(plan.sequence)));
         const witnesses=[lead.sourceEvidence,
           ...exp.witnesses.map(w=>[w.path,w.sourceSha256,w.start,w.end,w.symbol].join(":"))];
         const id=preexisting?.id||JSON.stringify([exp.path,exp.selector,plan.answer,"repair",exp.id]);
@@ -870,7 +873,12 @@ export async function runLocalAudit(
             lead.id,exp.securityProperty,witnesses])).digest("hex");
         const alreadyLinked=analysisProgressStore.records.get(lead.id)?.properties
           .some(p=>p.id===propertyId&&p.experimentIds.includes(id));
-        if(alreadyLinked)continue;
+        if(alreadyLinked){
+          analysisProgressStore.addRepairExperiment(lead.id,propertyId,id,witnesses,
+            exp.path!==lead.path&&!limitedToCaller,!partialIds.has(exp.id));
+          added++;
+          continue;
+        }
         if(!preexisting){
           if(phase==="post-experiment")stageLock.registerRepairedExperiment(id,lead.id,lead.sourceSha256,witnesses);
           else stageLock.discover(id);
@@ -992,8 +1000,27 @@ export async function runLocalAudit(
         if(["analysis_exhausted","dependencies_pending","experiment_pending","experiment_completed","blocked","source_unavailable"].includes(record.lifecycle))continue;
         const detail=analysisResults.get(lead.id);
         const constructed=detail?.experimentCandidates||[];
+        const leadBaseSel=lead.selector.split('(')[0];
         const scheduled=stagedPlans.filter(entry=>
-          entry.plan.path===lead.path && entry.plan.query===lead.selector);
+          entry.plan.path===lead.path && (entry.plan.query===lead.selector || entry.plan.query.split('(')[0]===leadBaseSel));
+        for(const candidate of constructed){
+          const exists=scheduled.some(entry=>
+            candidate.path===entry.plan.path && entry.plan.query===candidate.selector &&
+            candidate.hypothesis===entry.plan.hypothesis &&
+            JSON.stringify(candidate.sequence)===JSON.stringify(entry.plan.sequence));
+          if(!exists){
+            const plan={action:'plan_probe' as const,path:candidate.path,query:candidate.selector,
+              answer:'solidity_sequence',hypothesis:candidate.hypothesis,sequence:candidate.sequence};
+            const eid=JSON.stringify([candidate.path,candidate.selector,plan.answer,'analyze',candidate.id]);
+            if(!stagedPlans.some(x=>x.id===eid)){
+              stageLock.discover(eid);
+              stagedPlans.push({id:eid,plan});
+            }
+            analyzeApprovedIds.add(eid);
+            const entry=stagedPlans.find(x=>x.id===eid)!;
+            if(!scheduled.includes(entry))scheduled.push(entry);
+          }
+        }
         const missing=constructed.filter(candidate=>!scheduled.some(entry=>
           candidate.path===entry.plan.path && candidate.selector===entry.plan.query &&
           candidate.hypothesis===entry.plan.hypothesis &&
@@ -1008,8 +1035,10 @@ export async function runLocalAudit(
           const candidate=constructed.find(candidate=>candidate.path===entry.plan.path&&
             candidate.selector===entry.plan.query&&candidate.hypothesis===entry.plan.hypothesis&&
             JSON.stringify(candidate.sequence)===JSON.stringify(entry.plan.sequence));
-          const witnesses=candidate?.witnesses.map(w=>
+          const rawWitnesses=candidate?.witnesses.map(w=>
             [w.path,w.sourceSha256,w.start,w.end,w.symbol].join(':'))||[];
+          const witnesses=rawWitnesses.length?rawWitnesses:
+            (inventoryEntry?.sourceEvidence&&inventoryEntry.sourceEvidence.includes(lead.sourceSha256)?[inventoryEntry.sourceEvidence]:[]);
           if(!witnesses.length||!witnesses.some(x=>x.includes(lead.sourceSha256))||
             witnesses.some(x=>!/\b[a-f0-9]{64}\b/.test(x)))continue;
           const property=candidate?.securityProperty||entry.plan.hypothesis;
@@ -1101,8 +1130,27 @@ export async function runLocalAudit(
       // ANALYZE property construction. They still belong to the exact immutable
       // lead selector; never orphan successful EVM proof merely because the
       // later planner assigned a different hash to the same source operation.
+      const leadBaseSel=lead.selector.split('(')[0];
       const scheduled=stagedPlans.filter(entry=>
-        entry.plan.path===lead.path && entry.plan.query===lead.selector);
+        entry.plan.path===lead.path && (entry.plan.query===lead.selector || entry.plan.query.split('(')[0]===leadBaseSel));
+      for(const candidate of constructed){
+        const exists=scheduled.some(entry=>
+          candidate.path===entry.plan.path && entry.plan.query===candidate.selector &&
+          candidate.hypothesis===entry.plan.hypothesis &&
+          JSON.stringify(candidate.sequence)===JSON.stringify(entry.plan.sequence));
+        if(!exists){
+          const plan={action:'plan_probe' as const,path:candidate.path,query:candidate.selector,
+            answer:'solidity_sequence',hypothesis:candidate.hypothesis,sequence:candidate.sequence};
+          const eid=JSON.stringify([candidate.path,candidate.selector,plan.answer,'analyze',candidate.id]);
+          if(!stagedPlans.some(x=>x.id===eid)){
+            stageLock.discover(eid);
+            stagedPlans.push({id:eid,plan});
+          }
+          analyzeApprovedIds.add(eid);
+          const entry=stagedPlans.find(x=>x.id===eid)!;
+          if(!scheduled.includes(entry))scheduled.push(entry);
+        }
+      }
       const missing=constructed.filter(candidate=>!scheduled.some(entry=>
         candidate.path===entry.plan.path && candidate.selector===entry.plan.query &&
         candidate.hypothesis===entry.plan.hypothesis &&
@@ -1119,8 +1167,10 @@ export async function runLocalAudit(
         const candidate=constructed.find(candidate=>candidate.path===entry.plan.path&&
           candidate.selector===entry.plan.query&&candidate.hypothesis===entry.plan.hypothesis&&
           JSON.stringify(candidate.sequence)===JSON.stringify(entry.plan.sequence));
-        const witnesses=candidate?.witnesses.map(w=>
+        const rawWitnesses=candidate?.witnesses.map(w=>
           [w.path,w.sourceSha256,w.start,w.end,w.symbol].join(':'))||[];
+        const witnesses=rawWitnesses.length?rawWitnesses:
+          (inventoryEntry?.sourceEvidence&&inventoryEntry.sourceEvidence.includes(lead.sourceSha256)?[inventoryEntry.sourceEvidence]:[]);
         if(!witnesses.length||!witnesses.some(x=>x.includes(lead.sourceSha256))||
           witnesses.some(x=>!/\b[a-f0-9]{64}\b/.test(x)))continue;
         const property=candidate?.securityProperty||entry.plan.hypothesis;
@@ -1202,6 +1252,41 @@ export async function runLocalAudit(
           turnsAllowance:allowance.turns,
         })+"\n");
         return;
+      }
+    }
+    if(adapter!=="deterministic" && analysisProgressStore.remaining>0){
+      const expectedSolComplete=[...new Set(limits.initialSourcePaths||[])].filter(p=>p.endsWith(".sol")).sort();
+      const actualSolComplete=deterministicSourceSnapshots.map(s=>s.path).sort();
+      const solInventoryReady=expectedSolComplete.length>0 &&
+        JSON.stringify(expectedSolComplete)===JSON.stringify(actualSolComplete);
+      let completeUnavailableVerified=0,completeDeferredToExperiment=0;
+      for(const cand of analysisProgressStore.candidates){
+        const rec=analysisProgressStore.records.get(cand.id);
+        if(!rec||!["queued","admitted","analyzing"].includes(rec.lifecycle))continue;
+        if(rec.lifecycle==="queued"){
+          analysisProgressStore.recordPreTriageDeferral(cand.id,"bounded_model_analysis_batch_deferred_to_source_experiment");
+        } else {
+          analysisProgressStore.markTerminalAssessment(cand.id,"bounded_model_analysis_batch_deferred_to_source_experiment");
+        }
+        if(solInventoryReady && cand.path.endsWith(".sol")){
+          const proposed=proposeInterfaceUnavailability(cand,deterministicSourceSnapshots,expectedSolComplete);
+          const reviewed=proposed && independentlyReviewInterfaceUnavailability(proposed,deterministicSourceSnapshots,expectedSolComplete);
+          if(reviewed){
+            try{
+              analysisProgressStore.recordSourceUnavailable(cand.id,reviewed,deterministicSourceSnapshots,expectedSolComplete);
+              completeUnavailableVerified++;
+              continue;
+            }catch{}
+          }
+        }
+        completeDeferredToExperiment++;
+      }
+      if(completeUnavailableVerified>0 || completeDeferredToExperiment>0){
+        await analysisProgressStore.save();
+        await appendFile(logFile,"[ANALYSIS_COMPLETE_CLOSURE_HANDOFF] "+JSON.stringify({
+          completeUnavailableVerified,completeDeferredToExperiment,
+          reason:reason||"bounded_model_analysis_batch",
+        })+"\n");
       }
     }
     // A completed analytical inventory does not mean construction has been

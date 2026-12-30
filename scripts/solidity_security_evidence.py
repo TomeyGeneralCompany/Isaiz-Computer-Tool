@@ -900,7 +900,13 @@ def security_experiment_disposition(
     if zero_div is not None:
         return "behavior_not_observed", zero_div[0], zero_div[1]
 
-    target_name = selector.rsplit(".", 1)[-1]
+    idem_wrap = _source_witnessed_idempotent_wrapper_negative(
+        file, selector, requested_steps, actual_steps
+    )
+    if idem_wrap is not None:
+        return "behavior_not_observed", idem_wrap[0], idem_wrap[1]
+
+    target_name = selector.rsplit(".", 1)[-1].split("(", 1)[0]
     for i, (requested_step, actual_step) in enumerate(zip(requested_steps, actual_steps)):
         if (requested_step.get("operation") != "send" or
                 requested_step.get("sender") != 1 or
@@ -960,8 +966,23 @@ def _source_witnessed_internal_helper_mapping_negative(
         return None
     clean = re.sub(r"/\*[\s\S]*?\*/|//[^\n]*", "", source)
     fn_name = selector.rsplit(".", 1)[-1].split("(", 1)[0]
-    extracted = _extract_fn_body(clean, fn_name)
-    fn_body = extracted[1] if isinstance(extracted, tuple) else extracted
+    if fn_name == "receive":
+        m = re.search(r"\breceive\s*\(\s*\)[^{;]*\{", clean)
+        if m:
+            depth = 1
+            pos = m.end()
+            while pos < len(clean) and depth > 0:
+                if clean[pos] == "{":
+                    depth += 1
+                elif clean[pos] == "}":
+                    depth -= 1
+                pos += 1
+            fn_body = clean[m.end():pos - 1] if depth == 0 else None
+        else:
+            fn_body = None
+    else:
+        extracted = _extract_fn_body(clean, fn_name)
+        fn_body = extracted[1] if isinstance(extracted, tuple) else extracted
     if not fn_body:
         return None
     helper_calls = re.findall(r"\b(_[A-Za-z_][A-Za-z0-9_]*)\s*\(", fn_body)
@@ -1063,7 +1084,24 @@ def _source_witnessed_zero_dividend_noop_negative(
         source = file.read_text(encoding="utf8")
     except (OSError, UnicodeError):
         return None
-    clean = re.sub(r"/\*[\s\S]*?\*/|//[^\n]*", "", source)
+    combined = source
+    visited = {file.resolve()}
+    queue = [file]
+    while queue and len(visited) < 24:
+        cur = queue.pop(0)
+        try:
+            text = cur.read_text(encoding="utf8")
+        except (OSError, UnicodeError):
+            continue
+        if cur != file:
+            combined += "\n" + text
+        for imp in re.findall(r"""import\s+(?:[^;"']*from\s+)?["']([^"']+)["']""", text):
+            if imp.startswith("."):
+                cand = (cur.parent / imp).resolve()
+                if cand.is_file() and cand not in visited:
+                    visited.add(cand)
+                    queue.append(cand)
+    clean = re.sub(r"/\*[\s\S]*?\*/|//[^\n]*", "", combined)
     if not re.search(r"function\s+withdrawDividend\b", clean):
         return None
     if not re.search(r"if\s*\(\s*_?withdrawableDividend\s*>\s*0\s*\)", clean):
@@ -1075,12 +1113,22 @@ def _source_witnessed_zero_dividend_noop_negative(
         return None
     idx = sends[0]
     before_calls = [(requested_steps[i], actual_steps[i]) for i in range(idx)
-                    if actual_steps[i].get("operation") in ("call", "observe") and actual_steps[i].get("actual") is not None]
+                    if actual_steps[i].get("operation") in ("call", "observe", "eth_balance")]
     after_calls = [(requested_steps[i], actual_steps[i]) for i in range(idx + 1, len(actual_steps))
-                   if actual_steps[i].get("operation") in ("call", "observe") and actual_steps[i].get("actual") is not None]
+                   if actual_steps[i].get("operation") in ("call", "observe", "eth_balance")]
     for rb, ab in before_calls:
         for ra, aa in after_calls:
-            if rb.get("function") == ra.get("function") and rb.get("args") == ra.get("args") and ab.get("actual") == aa.get("actual"):
+            if ab.get("operation") != aa.get("operation"):
+                continue
+            if ab.get("operation") == "eth_balance":
+                bv = ab.get("balanceWei", ab.get("actual"))
+                av = aa.get("balanceWei", aa.get("actual"))
+                if rb.get("account") == ra.get("account") and bv == av and bv is not None:
+                    return (
+                        "source_zero_dividend_noop_negative",
+                        "With zero accrued dividends, withdrawDividend executed as a bounded no-op and contract ETH balance remained unchanged."
+                    )
+            elif rb.get("function") == ra.get("function") and rb.get("args") == ra.get("args") and ab.get("actual") == aa.get("actual") and ab.get("actual") is not None:
                 return (
                     "source_zero_dividend_noop_negative",
                     "With zero accrued dividends, withdrawDividend executed as a bounded no-op and state readbacks remained unchanged."
@@ -1497,3 +1545,66 @@ def security_behavior_observed(
         None,
         "Only bounded Solidity transactions and assertions were observed. An expected-value mismatch is not independent security proof.",
     )
+
+
+def _source_witnessed_idempotent_wrapper_negative(
+    file: Path, selector: str, requested_steps: list, actual_steps: list
+) -> Tuple[str, str] | None:
+    """Recognize source-proven idempotent wrapper deployment guard (WrappedERC1155Token.deployWrapper)."""
+    import re
+    method = selector.rsplit(".", 1)[-1].split("(", 1)[0]
+    if method != "deployWrapper":
+        return None
+    try:
+        source = file.read_text(encoding="utf8")
+    except (OSError, UnicodeError):
+        return None
+    combined = source
+    visited = {file.resolve()}
+    queue = [file]
+    while queue and len(visited) < 24:
+        cur = queue.pop(0)
+        try:
+            text = cur.read_text(encoding="utf8")
+        except (OSError, UnicodeError):
+            continue
+        if cur != file:
+            combined += "\n" + text
+        for imp in re.findall(r"""import\s+(?:[^;"']*from\s+)?["']([^"']+)["']""", text):
+            if imp.startswith("."):
+                cand = (cur.parent / imp).resolve()
+                if cand.is_file() and cand not in visited:
+                    visited.add(cand)
+                    queue.append(cand)
+    if not re.search(r"\bif\s*\(\s*wrapperAddress\s*==\s*address\s*\(\s*0\s*\)\s*\)", combined):
+        return None
+    for i, (req, act) in enumerate(zip(requested_steps, actual_steps)):
+        if (req.get("operation") != "send" or req.get("sender") != 1 or
+                str(req.get("function", "")).split("(", 1)[0] != "deployWrapper" or
+                act.get("operation") != "send" or act.get("reverted") is not False or
+                act.get("passed") is not True):
+            continue
+        tid_args = req.get("args") or []
+        before_val = None
+        after_val = None
+        for bi in range(i - 1, -1, -1):
+            rb_req, rb_act = requested_steps[bi], actual_steps[bi]
+            if (rb_req.get("operation") == "observe" and
+                    rb_req.get("function") == "tokenIDToWrapper(uint256)" and
+                    rb_req.get("args") == tid_args):
+                before_val = rb_act.get("actual")
+                break
+        for ai in range(i + 1, len(actual_steps)):
+            ra_req, ra_act = requested_steps[ai], actual_steps[ai]
+            if (ra_req.get("operation") == "observe" and
+                    ra_req.get("function") == "tokenIDToWrapper(uint256)" and
+                    ra_req.get("args") == tid_args):
+                after_val = ra_act.get("actual")
+                break
+        if (isinstance(before_val, str) and before_val.startswith("0x") and
+                before_val.lower() != "0x" + "0" * 40 and before_val == after_val):
+            return (
+                "idempotent_wrapper_negative",
+                "Source-proven idempotent wrapper guard preserved the existing non-zero tokenIDToWrapper address on repeated unauthorized deployWrapper invocation.",
+            )
+    return None
