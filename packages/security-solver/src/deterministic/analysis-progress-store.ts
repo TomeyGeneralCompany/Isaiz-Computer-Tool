@@ -474,6 +474,18 @@ export class AnalysisProgressStore {
         }
         if(p.unresolvedPrerequisites.length===0)p.state="test_completed";
       }
+      const verifiedAnchor=r.properties.find(p=>p.state==="test_completed"&&
+        p.unresolvedPrerequisites.length===0&&this.hasValidWitnesses(r,p.sourceWitnesses)&&
+        p.experimentIds.length>0&&p.experimentIds.every(eid=>this.hasValidEvidence(r,eid)));
+      if(verifiedAnchor){
+        for(const p of r.properties){
+          if(p.id!==verifiedAnchor.id&&!p.supersededBy&&p.state==="prerequisites_pending"&&
+            p.unresolvedPrerequisites.length>0&&
+            p.unresolvedPrerequisites.every(reason=>reason==="analysis_result_missing")){
+            p.supersededBy=verifiedAnchor.id;
+          }
+        }
+      }
       const successfulProperties=new Set(r.properties.filter(p=>p.state==="test_completed"&&
         p.experimentIds.length>0).map(p=>p.id));
       r.properties=r.properties.filter(p=>!(p.supersededBy&&successfulProperties.has(p.supersededBy)));
@@ -626,14 +638,46 @@ export class AnalysisProgressStore {
     record.lifecycle=this.isConclusive(record)?"experiment_completed":
       record.properties.some(p=>p.state==="prerequisites_pending")?"dependencies_pending":"experiment_pending";
   }
-  // Mark any orphaned unexecuted test_constructed property from a prior run
-  // (no verified evidence and not staged in the current run's queue) as
-  // superseded by a verified or actively staged source-witnessed property on
-  // the same lead. Superseded entries are only pruned once the replacement
-  // property produces verified EVM evidence (state === "test_completed").
+  hasVerifiedPropertyExperiment(leadId:string,experimentId:string):boolean {
+    const record=this.records.get(leadId);
+    if(!record||!this.hasValidEvidence(record,experimentId))return false;
+    return record.properties.some(p=>p.experimentIds.includes(experimentId)&&
+      p.unresolvedPrerequisites.length===0&&
+      this.hasValidWitnesses(record,p.sourceWitnesses));
+  }
+  // Reconcile obsolete unexecuted experiment IDs and orphaned test_constructed
+  // properties from prior runs when the same lead/property already carries
+  // cryptographically verified EVM evidence (or an actively staged replacement)
+  // for valid source witnesses. Never drops a property's only experiment ID,
+  // never drops an actively staged experiment ID, and never clears unresolved
+  // prerequisites without verified replacement evidence.
   supersedeOrphanedConstructedProperties(leadId:string,activeStagedIds:ReadonlySet<string>):boolean {
     const record=this.records.get(leadId);
     if(!record)return false;
+    let changed=false;
+    for(const p of record.properties){
+      if(p.unresolvedPrerequisites.length===0&&
+        this.hasValidWitnesses(record,p.sourceWitnesses)&&
+        p.experimentIds.length>1){
+        const verifiedIds=p.experimentIds.filter(id=>this.hasValidEvidence(record,id));
+        if(verifiedIds.length>0){
+          const kept=p.experimentIds.filter(id=>
+            this.hasValidEvidence(record,id)||activeStagedIds.has(id));
+          if(kept.length>0&&kept.length<p.experimentIds.length){
+            const removed=p.experimentIds.filter(id=>!kept.includes(id));
+            for(const attempt of record.inconclusiveAttempts||[]){
+              if(removed.includes(attempt.experimentId)&&!attempt.replacedBy){
+                attempt.replacedBy=verifiedIds[0];
+              }
+            }
+            p.experimentIds=kept;
+            p.state=p.experimentIds.every(id=>this.hasValidEvidence(record,id))?
+              "test_completed":"test_constructed";
+            changed=true;
+          }
+        }
+      }
+    }
     const anchor=record.properties.find(p=>
       p.state==="test_completed"&&p.unresolvedPrerequisites.length===0&&
       this.hasValidWitnesses(record,p.sourceWitnesses)&&p.experimentIds.length>0&&
@@ -642,20 +686,26 @@ export class AnalysisProgressStore {
       p.state==="test_constructed"&&p.unresolvedPrerequisites.length===0&&
       this.hasValidWitnesses(record,p.sourceWitnesses)&&p.experimentIds.length>0&&
       p.experimentIds.some(id=>activeStagedIds.has(id)));
-    if(!anchor)return false;
-    let changed=false;
-    for(const p of record.properties){
-      if(p.id===anchor.id)continue;
-      if(p.state==="test_constructed"&&p.experimentIds.length>0&&
-        p.experimentIds.every(id=>!this.hasValidEvidence(record,id)&&!activeStagedIds.has(id))){
-        if(p.supersededBy!==anchor.id){
-          p.supersededBy=anchor.id;
-          changed=true;
+    if(anchor){
+      const anchorVerified=anchor.state==="test_completed"&&
+        anchor.experimentIds.every(id=>this.hasValidEvidence(record,id));
+      for(const p of record.properties){
+        if(p.id===anchor.id)continue;
+        const isOrphanedConstructed=p.state==="test_constructed"&&p.experimentIds.length>0&&
+          p.experimentIds.every(id=>!this.hasValidEvidence(record,id)&&!activeStagedIds.has(id));
+        const isLegacyWitnessless=anchorVerified&&p.sourceWitnesses.length===0&&
+          p.unresolvedPrerequisites.length===0;
+        if(isOrphanedConstructed||isLegacyWitnessless){
+          if(p.supersededBy!==anchor.id){
+            p.supersededBy=anchor.id;
+            changed=true;
+          }
         }
       }
     }
     if(!changed)return false;
-    const successful=new Set(record.properties.filter(p=>p.state==="test_completed"&&p.experimentIds.length>0).map(p=>p.id));
+    const successful=new Set(record.properties.filter(p=>p.state==="test_completed"&&
+      p.experimentIds.length>0&&p.experimentIds.every(id=>this.hasValidEvidence(record,id))).map(p=>p.id));
     record.properties=record.properties.filter(p=>!(p.supersededBy&&successful.has(p.supersededBy)));
     this.pruneSubsumedWitnesslessProperties(record);
     record.lifecycle=this.isConclusive(record)?"experiment_completed":

@@ -262,7 +262,10 @@ contract TomeyERC1155ProbeHarness is ERC1155Upgradeable {
   const candidates = Object.entries(compiled.contracts?.[selectedFile] || {}).filter(([name, artifact]) =>
     (!contractName || name === contractName) && artifact.evm.bytecode.object &&
     (sequenceMode || !artifact.abi.some(a => a.type === 'constructor' && a.inputs.length)) &&
-    artifact.abi.some(a => a.type === 'function' && a.name === functionName &&
+    artifact.abi.some(a =>
+      ((a.type === 'function' && a.name === functionName) ||
+        (sequenceMode && a.type === 'receive' && functionName === 'receive') ||
+        (sequenceMode && a.type === 'fallback' && functionName === 'fallback')) &&
       (sequenceMode || ['pure', 'view'].includes(a.stateMutability) &&
       a.inputs.length === 1 && a.inputs[0].type === 'string' &&
       a.outputs.length === 1 && a.outputs[0].type === 'string')));

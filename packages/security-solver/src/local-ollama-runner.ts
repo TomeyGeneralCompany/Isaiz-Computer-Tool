@@ -874,8 +874,8 @@ export async function runLocalAudit(
         const leadRecord=analysisProgressStore.records.get(lead.id);
         const alreadyLinked=leadRecord?.properties
           .some(p=>p.id===propertyId&&p.experimentIds.includes(id));
-        const alreadyVerified=leadRecord?.properties
-          .some(p=>p.id===propertyId&&p.experimentIds.includes(id)&&p.state==="test_completed");
+        const alreadyVerified=analysisProgressStore.hasVerifiedPropertyExperiment(lead.id,id)||
+          !!leadRecord?.properties.some(p=>p.id===propertyId&&p.experimentIds.includes(id)&&p.state==="test_completed");
         if(!alreadyVerified){
           if(!preexisting){
             if(phase==="post-experiment")stageLock.registerRepairedExperiment(id,lead.id,lead.sourceSha256,witnesses);

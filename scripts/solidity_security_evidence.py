@@ -29,9 +29,14 @@ def _strip_comments(text: str) -> str:
 
 def _extract_fn_bodies(source: str, fn_name: str) -> list[Tuple[str, str]]:
     cleaned = _strip_comments(source)
-    pattern = re.compile(
-        r"\bfunction\s+" + re.escape(fn_name) + r"\s*\([^)]*\)\s*(?:external|public)\b[^;{]*\{"
-    )
+    if fn_name in ("receive", "fallback"):
+        pattern = re.compile(
+            r"\b" + re.escape(fn_name) + r"\s*\([^)]*\)\s*(?:external\b[^;{]*|[^;{]*\bexternal\b[^;{]*)\{"
+        )
+    else:
+        pattern = re.compile(
+            r"\bfunction\s+" + re.escape(fn_name) + r"\s*\([^)]*\)\s*(?:external|public)\b[^;{]*\{"
+        )
     out=[]
     for m in pattern.finditer(cleaned):
         depth = 1
@@ -1043,8 +1048,9 @@ def _source_witnessed_noop_stub_negative(
     clean = re.sub(r"/\*[\s\S]*?\*/|//[^\n]*", "", source)
     fn_name = selector.rsplit(".", 1)[-1].split("(", 1)[0]
     extracted = _extract_fn_body(clean, fn_name)
+    fn_header = extracted[0] if isinstance(extracted, tuple) else ""
     fn_body = extracted[1] if isinstance(extracted, tuple) else extracted
-    if fn_body is None:
+    if not fn_header or fn_body is None:
         return None
     stripped = re.sub(r"\s+", " ", fn_body).strip()
     is_noop = (
