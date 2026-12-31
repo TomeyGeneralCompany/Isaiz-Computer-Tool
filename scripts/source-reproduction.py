@@ -186,39 +186,60 @@ def execution_capability(repository: Path, file: str, function: str, kind: str) 
             if len(parts) != 2:
                 return False, f'Solidity probe target {function} must be Contract.function'
             contract_name, method_name = parts
+            base_method = method_name.split('(', 1)[0]
             if not re.search(rf'\bcontract\s+{re.escape(contract_name)}\b', source):
                 return False, f'Solidity contract {contract_name} is not declared in {file}'
-            if not re.search(rf'\bfunction\s+{re.escape(method_name)}\s*\(', source):
-                # Directly inherited method execution is allowed only when an
-                # acquired, explicitly imported base contains the actual
-                # source-implemented function. An interface signature or
-                # arbitrary network/mocked implementation is insufficient.
-                inherited=False
-                for entry in re.finditer(r'\bimport\b[^;]{0,1000}["\']([^"\']+)["\']\s*;', source):
-                    imported_path=entry.group(1)
-                    if not imported_path.startswith('.'):
-                        continue
-                    try:
-                        parent=(target.parent/imported_path).resolve(strict=True)
-                        if not parent.is_relative_to(repository) or not parent.is_file():
-                            continue
-                        parent_source=parent.read_text(errors='replace')
-                    except OSError:
-                        continue
+            fn_pattern = (
+                r'\breceive\s*\(\s*\)[^;]{0,500}\{'
+                if base_method == 'receive'
+                else rf'\bfunction\s+{re.escape(base_method)}\s*\([^;]{{0,500}}\)[^;]{{0,500}}\{{'
+            )
+            decl_pattern = (
+                r'\breceive\s*\(\s*\)'
+                if base_method == 'receive'
+                else rf'\bfunction\s+{re.escape(base_method)}\s*\('
+            )
+            if not re.search(decl_pattern, source):
+                # Inherited method execution is allowed only when an acquired,
+                # transitively imported base contract in the repository contains
+                # the actual source-implemented function body.
+                inherited = False
+                visited_files = {target.resolve()}
+                queue = [(target.resolve(), source, contract_name)]
+                while queue and len(visited_files) <= 64 and not inherited:
+                    cur_path, cur_source, cur_contract = queue.pop(0)
+                    ancestors = []
                     for base in re.finditer(
-                        rf'\bcontract\s+{re.escape(contract_name)}\s+is\s+([^{{;]{{1,400}})\{{',
-                        source):
-                        for ancestor in re.findall(r'\b[A-Za-z_][A-Za-z0-9_]*\b', base.group(1)):
-                            if (re.search(r'\b(?:abstract\s+)?contract\s+'+re.escape(ancestor)+r'\b', parent_source)
-                                    and re.search(
-                                        rf'\bfunction\s+{re.escape(method_name)}\s*\([^;]{{0,500}}\)[^;]{{0,500}}\{{',
-                                        parent_source)):
-                                inherited=True
-                                break
+                        rf'\b(?:abstract\s+)?contract\s+{re.escape(cur_contract)}\s+is\s+([^{{;]{{1,400}})\{{',
+                        cur_source):
+                        ancestors.extend(re.findall(r'\b[A-Za-z_][A-Za-z0-9_]*\b', base.group(1)))
+                    if not ancestors:
+                        continue
+                    candidate_files = [(cur_path, cur_source)]
+                    for entry in re.finditer(r'\bimport\b[^;]{0,1000}["\']([^"\']+)["\']\s*;', cur_source):
+                        imported_path = entry.group(1)
+                        if not imported_path.startswith('.'):
+                            continue
+                        try:
+                            parent = (cur_path.parent / imported_path).resolve(strict=True)
+                            if not parent.is_relative_to(repository) or not parent.is_file():
+                                continue
+                            candidate_files.append((parent, parent.read_text(errors='replace')))
+                        except OSError:
+                            continue
+                    for parent_path, parent_source in candidate_files:
+                        for ancestor in ancestors:
+                            if re.search(r'\b(?:abstract\s+)?contract\s+' + re.escape(ancestor) + r'\b', parent_source):
+                                if re.search(fn_pattern, parent_source):
+                                    inherited = True
+                                    break
+                                if parent_path not in visited_files:
+                                    visited_files.add(parent_path)
+                                    queue.append((parent_path, parent_source, ancestor))
+                                elif parent_path == cur_path and ancestor != cur_contract:
+                                    queue.append((parent_path, parent_source, ancestor))
                         if inherited:
                             break
-                    if inherited:
-                        break
                 if not inherited:
                     return False, f'Solidity function {method_name} has no acquired executable body in {file}'
             return True, None
@@ -457,7 +478,7 @@ def run_probe(repository: Path, specification: dict, _dependency_round: int = 0)
     if not isinstance(file,str) or len(file)>4096 or Path(file).suffix not in ('.py','.js','.mjs','.cjs','.ts','.tsx','.jsx','.sol','.java'): raise ValueError('Python, JavaScript/TypeScript, Java or Solidity source path required')
     target=(repository/file).resolve(strict=True)
     if not target.is_relative_to(repository) or not target.is_file() or target.stat().st_size>256000: raise ValueError('Source outside repository or too large')
-    if not isinstance(function,str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,79}(?:\.[A-Za-z][A-Za-z0-9_]{0,79})?',function): raise ValueError('Public top-level function name required')
+    if not isinstance(function,str) or len(function)>200 or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,79}(?:\.[A-Za-z][A-Za-z0-9_]{0,79}(?:\([A-Za-z0-9_,()\[\]]*\))?)?',function) or (kind != 'solidity_sequence' and '(' in function): raise ValueError('Public top-level function name required')
     if kind not in ('html_reflection','entry_html_reflection','path_construction','sql_construction','command_construction','solidity_sequence','java_sequence','python_sequence','javascript_sequence','javascript_property_batch'): raise ValueError('Unsupported probe kind')
     if not isinstance(nonce,str) or not re.fullmatch(r'[a-f0-9]{32}',nonce): raise ValueError('Invalid probe nonce')
     language = 'python' if file.endswith('.py') else 'solidity' if file.endswith('.sol') else 'java' if file.endswith('.java') else 'javascript'

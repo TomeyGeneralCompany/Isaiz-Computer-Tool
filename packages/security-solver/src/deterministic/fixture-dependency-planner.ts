@@ -1635,9 +1635,10 @@ export function resolveSourceFixtureDependencies(
     ])];
     const interfaceSourcePath=sourceTypePath(ownerSource,typ)||undefined;
     const choices=concreteEntries.filter(({node,source})=>
-      extendsType(node,typ)||(receiverMethods.length>0&&
-        verifyAcquiredReceiverMethods(typ,receiverMethods,source.path,node.name,
-          sources,interfaceSourcePath).ok));
+      /^[A-Za-z0-9_.\/-]+\.sol$/.test(source.path)&&!source.path.startsWith("/")&&(
+        extendsType(node,typ)||(receiverMethods.length>0&&
+          verifyAcquiredReceiverMethods(typ,receiverMethods,source.path,node.name,
+            sources,interfaceSourcePath).ok)));
     const qualified=receiverMethods.length?
       choices.filter(choice=>verifyAcquiredReceiverMethods(typ,receiverMethods,
         choice.source.path,choice.node.name,sources,interfaceSourcePath).ok):choices;

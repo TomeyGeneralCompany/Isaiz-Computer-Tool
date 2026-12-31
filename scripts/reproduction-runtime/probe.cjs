@@ -224,7 +224,8 @@ contract TomeyERC1155ProbeHarness is ERC1155Upgradeable {
   const compilerGroups=new Set(Object.values(compileSources).map(entry=>
     resolveSolc(entry.content).solc.version()));
   const parts = effectiveSpec.function.split('.');
-  const functionName = parts.pop();
+  const rawFunctionName = parts.pop();
+  const functionName = rawFunctionName ? rawFunctionName.split('(')[0] : rawFunctionName;
   const contractName = deployment ? deployment.contract : parts.pop();
   const selectedFile = deployment ? deployment.file : spec.file;
   let compiled = null;

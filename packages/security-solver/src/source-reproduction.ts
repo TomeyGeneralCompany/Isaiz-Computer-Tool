@@ -14,12 +14,15 @@ const sha = (value:string | Buffer) => createHash("sha256").update(value).digest
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 import {javaSequenceSchema, type JavaSequence} from "./java-sequence";
 import {polyglotSequenceSchema,type PolyglotSequence} from "./polyglot-sequence";
-export const sourceProbeSpecSchema = z.object({file:z.string().min(1).max(4096),function:z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,79}(?:\.[A-Za-z][A-Za-z0-9_]{0,79})?$/),
+export const sourceProbeSpecSchema = z.object({file:z.string().min(1).max(4096),function:z.string().max(200).regex(/^[A-Za-z][A-Za-z0-9_]{0,79}(?:\.[A-Za-z][A-Za-z0-9_]{0,79}(?:\([A-Za-z0-9_,()[\]]*\))?)?$/),
   kind:z.enum(["html_reflection","entry_html_reflection","path_construction","sql_construction","command_construction","solidity_sequence","java_sequence","python_sequence","javascript_sequence"]),sequence:z.union([soliditySequenceSchema,javaSequenceSchema,polyglotSequenceSchema]).optional(),nonce:z.string().regex(/^[a-f0-9]{32}$/)}).strict().superRefine((spec,ctx)=>{
+    if(spec.kind !== "solidity_sequence" && spec.function.includes("("))
+      ctx.addIssue({code:z.ZodIssueCode.custom,message:"ABI overload signature is only valid for solidity_sequence"});
     if(spec.kind === "solidity_sequence") {
+      const targetMethod=spec.function.includes(".")?spec.function.split(".")[1].split("(")[0]:"";
       if(!spec.file.endsWith(".sol") || !spec.function.includes(".") || !spec.sequence ||
          !soliditySequenceSchema.safeParse(spec.sequence).success ||
-         !(spec.sequence as SoliditySequence)?.steps?.some(step=>"function" in step && typeof step.function==="string" && !("deploymentId" in step && step.deploymentId) && step.function.split("(")[0]===spec.function.split(".")[1]))
+         !(spec.sequence as SoliditySequence)?.steps?.some(step=>"function" in step && typeof step.function==="string" && !("deploymentId" in step && step.deploymentId) && step.function.split("(")[0]===targetMethod))
         ctx.addIssue({code:z.ZodIssueCode.custom,message:"Solidity sequence must exercise the selected Contract.function"});
     } else if(spec.kind === "java_sequence") {
       if(!spec.file.endsWith(".java") || !spec.function.includes(".") || !javaSequenceSchema.safeParse(spec.sequence).success ||
@@ -81,6 +84,7 @@ export const sequenceObservations = z.object({contract:z.string(),accounts:z.arr
       expectedEvents:z.array(eventCheckSchema).max(16).optional(),eventsPassed:z.boolean().optional()}),
     z.object({operation:z.literal("setup"),deploymentId:z.string().optional(),function:z.string(),sender:z.number(),gasUsed:z.string(),passed:z.literal(true),purpose:z.string(),receipt:evmReceiptSchema.optional()}),
     z.object({operation:z.literal("eth_balance"),target:z.string(),address:z.string(),balanceWei:z.string(),passed:z.boolean()}),
+    z.object({operation:z.literal("advance_time"),seconds:z.string(),fromTimestamp:z.string(),toTimestamp:z.string(),elapsedSeconds:z.string(),passed:z.boolean()}),
   ])).min(1).max(48)});
 const javaSequenceObservations=z.object({constructor:z.array(z.unknown()),steps:z.array(z.object({operation:z.literal("call"),function:z.string(),actual:z.string(),expected:z.unknown().optional(),passed:z.boolean()})).min(1).max(12)});
 const polyglotSequenceObservations=z.object({factory:z.string().nullable(),steps:z.array(z.object({

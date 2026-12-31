@@ -5745,6 +5745,7 @@ function guardedAuthorizationRejectionExperiment(
     const cleanId=depId.replace(/[^A-Za-z0-9_-]/g,'_').replace(/^[^A-Za-z]/,'d_').slice(0,48);
     if(prepDeployments.some(d=>d.id===cleanId))return `$deployment:${cleanId}`;
     const depSnap=[...sources.values()].find(s=>
+      /^[A-Za-z0-9_.\/-]+\.sol$/.test(s.path)&&!s.path.startsWith('/')&&
       !isTestOrMockPath(s.path)&&(
         s.path.endsWith('/'+typeName+'.sol')||
         new RegExp(`\\bcontract\\s+${typeName}\\b`).test(s.content)

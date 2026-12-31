@@ -465,9 +465,15 @@ export class AnalysisProgressStore {
           r.experimentEvidence.push({experimentId:id,leadId:r.id,
             sourceCommit:r.sourceCommit,sourceSha256:r.sourceSha256,...evidence});
       }
-      for(const p of r.properties)if(p.experimentIds.includes(id)&&
-        p.unresolvedPrerequisites.length===0&&this.hasValidEvidence(r,id))
-        p.state="test_completed";
+      for(const p of r.properties)if(p.experimentIds.includes(id)&&this.hasValidEvidence(r,id)){
+        // A fresh verified EVM execution of this exact experiment ID discharges
+        // any prior inconclusive retry blocker recorded against that same ID.
+        if(p.unresolvedPrerequisites.length){
+          p.unresolvedPrerequisites=p.unresolvedPrerequisites.filter(
+            x=>!(x.startsWith("experiment_")&&x.includes(":"+id+":")));
+        }
+        if(p.unresolvedPrerequisites.length===0)p.state="test_completed";
+      }
       const successfulProperties=new Set(r.properties.filter(p=>p.state==="test_completed"&&
         p.experimentIds.length>0).map(p=>p.id));
       r.properties=r.properties.filter(p=>!(p.supersededBy&&successfulProperties.has(p.supersededBy)));
@@ -535,7 +541,7 @@ export class AnalysisProgressStore {
       if(/UNKNOWN_ASSERTION\((?:no_supported_property|missing_observable_state)\)/.test(reason))return true;
       if(reason==="source_grounded_falsifier_missing"||reason==="source_abi_declarations_missing"||reason==="analysis_result_missing")return true;
       if(/^(?:HYPOTHESIS_CONSTRUCTION_UNSUPPORTED|HYPOTHESIS_CONSTRUCTION_INCOMPLETE|NO_SUPPORTED_PROPERTY)\b/.test(reason))return true;
-      if(/^(?:constructed_but_not_scheduled|foundry_property_replay_error):/.test(reason))return true;
+      if(/^(?:constructed_but_not_scheduled|foundry_property_replay_error|experiment_(?:incomplete|unsupported|rejected)):/.test(reason))return true;
       if(/UNKNOWN_ASSERTION\(missing_fixture\)/.test(reason)){
         return resolvedAbstractFixture || !/abstract and cannot be instantiated directly/.test(reason);
       }
