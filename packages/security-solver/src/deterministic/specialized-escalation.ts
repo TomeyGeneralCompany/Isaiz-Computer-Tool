@@ -75,7 +75,9 @@ import {
 } from "./adapters/eslint-security-adapter";
 import {
   isPmdAvailable,
+  isSpotBugsAvailable,
   runPmdJavaAnalysis,
+  runSpotBugsJavaAnalysis,
 } from "./adapters/java-sast-adapter";
 import {
   isGosecAvailable,
