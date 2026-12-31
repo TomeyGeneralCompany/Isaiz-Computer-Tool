@@ -117,6 +117,7 @@ export type EscalationAdapterName =
   | "ruff"
   | "eslint-security"
   | "pmd"
+  | "spotbugs"
   | "gosec"
   | "osv-scanner"
   | "vyper-verifier"
@@ -186,6 +187,7 @@ export interface SpecializedEscalationHooks {
   runRuff?: (input: { file: string; source: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
   runEslint?: (input: { file: string; source: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
   runPmd?: (input: { file: string; source: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
+  runSpotBugs?: (input: { file: string; source: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
   runGosec?: (input: { file: string; source: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
   runOsvScanner?: (input: { repositoryDir: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
   runVyperVerifier?: (input: { file: string; source: string; lead: LeadAnalysisInput; }) => { status: "completed" | "unavailable" | "error"; facts: ProgramFact[]; error?: string; };
@@ -1432,6 +1434,19 @@ export function runClosedLoopLeadAnalysis(input: ClosedLoopLeadInput): ClosedLoo
       addedFacts.push(...pRes.facts);
       if (pRes.facts.length > 0) escalatedAdapters.push("pmd");
       steps.push({ adapter: "pmd", attempted: true, reason: "PMD Java security ruleset pass", status: "executed", factsAdded: pRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
+    }
+  }
+
+  // 14b. Java SpotBugs + FindSecBugs bytecode security escalation
+  if (!provedUnsat && language === "java" && targetSource && (input.hooks?.runSpotBugs || isSpotBugsAvailable())) {
+    const t0 = Date.now();
+    const sbRes = input.hooks?.runSpotBugs
+      ? input.hooks.runSpotBugs({ file: input.lead.path, source: targetSource.content, lead: input.lead })
+      : runSpotBugsJavaAnalysis({ file: input.lead.path, source: targetSource.content, allSources: input.sources, timeoutMs: 35_000 });
+    if (sbRes.status === "completed") {
+      addedFacts.push(...sbRes.facts);
+      if (sbRes.facts.length > 0) escalatedAdapters.push("spotbugs");
+      steps.push({ adapter: "spotbugs", attempted: true, reason: "SpotBugs + FindSecBugs bytecode security pass", status: "executed", factsAdded: sbRes.facts.length, edgesAdded: 0, elapsedMs: Date.now() - t0 });
     }
   }
 

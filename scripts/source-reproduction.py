@@ -468,6 +468,31 @@ def solidity_compile_cache_path(repository: Path, specification: dict) -> Path |
         return None
     return cache_root / f'{hasher.hexdigest()}.json'
 
+def find_lotus_java_libs() -> tuple[Path | None, list[str]]:
+    """Locate controller-installed read-only Java API JARs (Servlet, Spring, TronDAO/Guava/Protobuf/Netty)."""
+    candidates = []
+    env_dir = os.environ.get("LOTUS_JAVA_LIBS", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    specialist_root = os.environ.get("LOTUS_SPECIALIST_ROOT", "").strip()
+    if specialist_root:
+        candidates.append(Path(specialist_root) / "java-libs")
+    candidates.append(Path.home() / ".lotus-tools" / "java-libs")
+    for directory in candidates:
+        try:
+            if not directory.is_dir():
+                continue
+            jars = sorted(
+                jar.name for jar in directory.iterdir()
+                if jar.is_file() and jar.suffix == ".jar" and jar.stat().st_size > 0
+            )[:64]
+            if jars:
+                return directory.resolve(), [f"/java-libs/{name}" for name in jars]
+        except OSError:
+            continue
+    return None, []
+
+
 def run_probe(repository: Path, specification: dict, _dependency_round: int = 0) -> dict:
     repository=repository.resolve(strict=True)
     if not repository.is_dir(): raise ValueError('Repository directory required')
@@ -585,8 +610,9 @@ def run_probe(repository: Path, specification: dict, _dependency_round: int = 0)
         (work/'probe.py').write_text((runtime/('java-sequence.py' if kind == 'java_sequence' else 'java-probe.py')).read_text() if language == 'java' else PROBE)
         (work/'spec.json').write_text(json.dumps(specification))
         java_jars = prepare_java_classpath(repository,target,work/'java-deps') if language == 'java' else []
+        lotus_java_libs_dir, lotus_java_lib_jars = find_lotus_java_libs() if language == 'java' else (None, [])
         # Controller-owned only: never accept a model-supplied classpath.
-        specification = {**specification, 'javaClasspath': java_jars}
+        specification = {**specification, 'javaClasspath': [*java_jars, *lotus_java_lib_jars]}
         (work/'spec.json').write_text(json.dumps(specification))
         compile_cache_file = solidity_compile_cache_path(repository, specification) if language == 'solidity' else None
         compile_cache_binds = []
@@ -602,6 +628,8 @@ def run_probe(repository: Path, specification: dict, _dependency_round: int = 0)
             compile_cache_out.write_bytes(b'')
             compile_cache_binds += ['--bind', str(compile_cache_out), '/compile-cache-out.json']
         java_dependency_bind = ['--ro-bind',str(work/'java-deps'),'/java-deps'] if language == 'java' and (work/'java-deps').is_dir() else []
+        if language == 'java' and lotus_java_libs_dir is not None:
+            java_dependency_bind += ['--ro-bind', str(lotus_java_libs_dir), '/java-libs']
         runtime_binds = ['--ro-bind',str(java_home),'/jdk',*java_config_binds,'--ro-bind',str(runtime),'/runtime'] if language == 'java' else [] if language == 'python' else [
             '--ro-bind',str(Path(node).resolve()),'/probe-node',
             '--ro-bind',str(runtime),'/runtime']

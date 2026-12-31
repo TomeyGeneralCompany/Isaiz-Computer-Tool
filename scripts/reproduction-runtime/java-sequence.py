@@ -79,6 +79,10 @@ public class TomeyJavaSequence {
   }
   if(tag=='s') {
    if(type==String.class||type==CharSequence.class||type==Object.class)return raw;
+   if(type==byte[].class)return raw.getBytes(StandardCharsets.UTF_8);
+   if(type==java.math.BigInteger.class)return new java.math.BigInteger(raw);
+   if(type==java.math.BigDecimal.class)return new java.math.BigDecimal(raw);
+   if(type==java.nio.ByteBuffer.class)return java.nio.ByteBuffer.wrap(raw.getBytes(StandardCharsets.UTF_8));
    if(type==char.class||type==Character.class) {if(raw.length()!=1)throw new IllegalArgumentException("char");return raw.charAt(0);}
   }
   if(tag=='b'&&(type==boolean.class||type==Boolean.class))return Boolean.parseBoolean(raw);
@@ -89,6 +93,8 @@ public class TomeyJavaSequence {
    if(type==float.class||type==Float.class)return Float.valueOf(raw);
    if(type==short.class||type==Short.class)return Short.valueOf(raw);
    if(type==byte.class||type==Byte.class)return Byte.valueOf(raw);
+   if(type==java.math.BigInteger.class)return new java.math.BigInteger(raw);
+   if(type==java.math.BigDecimal.class)return new java.math.BigDecimal(raw);
   }
   throw new IllegalArgumentException("unsupported argument type "+type.getName());
  }
@@ -128,7 +134,7 @@ public class TomeyJavaSequence {
    Method m=method(type,name,args);
    if(!Modifier.isStatic(m.getModifiers())&&instance==null)instance=construct(type,ctor);
    Object result=m.invoke(Modifier.isStatic(m.getModifiers())?null:instance,bind(args,m.getParameterTypes()));
-   String value=result==null?"null":String.valueOf(result);
+   String value=result==null?"null":(result instanceof byte[] ? new String((byte[])result,StandardCharsets.UTF_8) : String.valueOf(result));
    if(value.length()>16000)throw new IllegalArgumentException("result too large");
    results[i]=Base64.getEncoder().encodeToString(value.getBytes(StandardCharsets.UTF_8));
   }

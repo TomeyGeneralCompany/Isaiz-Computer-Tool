@@ -68,9 +68,21 @@ declaration = re.search(
     r'\s+[A-Za-z_$][\w$]*\s*\)',
     code
 )
-if not declaration and not sequence_mode:
+web_declaration = re.search(
+    r'\b(?:public|protected)\s+(?:static\s+)?(?:final\s+)?'
+    r'(?:void|String|Object|ResponseEntity(?:<[^>{}]+>)?)\s+'
+    + method_name + r'\s*\(((?:[^(){};]|\([^()]{0,120}\)){1,400})\)',
+    code
+)
+if web_declaration and not re.search(
+    r'\bHttpServletRequest\b|\bHttpServletResponse\b|@(?:RequestParam|PathVariable|RequestHeader|RequestBody)\b',
+    web_declaration.group(1)
+):
+    web_declaration = None
+matched_decl = declaration or web_declaration
+if not matched_decl and not sequence_mode:
     raise ValueError('TOMEY_INVALID_JAVA_PROBE: no supported one-input/text-output declaration')
-if re.search(r'\binterface\s+' + re.escape(parts[0]) + r'\b', code) and not re.search(r'\bstatic\b', declaration.group(0)):
+if matched_decl and re.search(r'\binterface\s+' + re.escape(parts[0]) + r'\b', code) and not re.search(r'\bstatic\b', matched_decl.group(0)):
     raise ValueError('TOMEY_INVALID_JAVA_PROBE: interface instance method cannot be constructed')
 source_root = target.parent
 for component in reversed(package.split('.') if package else []):
@@ -166,13 +178,128 @@ public class TomeyJavaProbe {
       !URI.class.isAssignableFrom(ret))continue;
    method=candidate;best=rank;
   }
-  if(method==null)throw new IllegalArgumentException("No supported public one-argument overload");
-  Object receiver=Modifier.isStatic(method.getModifiers())?null:target.getConstructor().newInstance();
+  if(method!=null) {
+   Object receiver=Modifier.isStatic(method.getModifiers())?null:target.getConstructor().newInstance();
+   String[] results=new String[2];
+   for(int i=0;i<2;i++) {
+    byte[] input=Base64.getDecoder().decode(args[i+2]);
+    Object value=method.invoke(receiver,argument(method.getParameterTypes()[0],input));
+    byte[] bytes=outputBytes(value);
+    if(bytes.length>16000)throw new IllegalArgumentException("Probe output too large");
+    results[i]=Base64.getEncoder().encodeToString(bytes);
+   }
+   output.println(results[0]);output.println(results[1]);
+   return;
+  }
+  Method webMethod=null;
+  for(Method candidate:target.getDeclaredMethods()) {
+   if(!candidate.getName().equals(args[1]) || candidate.getParameterCount()==0 || candidate.getParameterCount()>6)continue;
+   if(!Modifier.isPublic(candidate.getModifiers()) && !Modifier.isProtected(candidate.getModifiers()))continue;
+   boolean supported=true;
+   for(Class<?> pt:candidate.getParameterTypes()) {
+    String pn=pt.getName();
+    if(!(pt==String.class || pt==CharSequence.class || pt==java.util.Map.class ||
+         pn.endsWith(".HttpServletRequest") || pn.endsWith(".HttpServletResponse") ||
+         pn.equals("org.springframework.ui.Model") || pn.equals("org.springframework.http.HttpHeaders"))) {
+     supported=false;break;
+    }
+   }
+   if(supported){webMethod=candidate;break;}
+  }
+  if(webMethod==null)throw new IllegalArgumentException("No supported public one-argument overload");
+  webMethod.setAccessible(true);
+  Object receiver=null;
+  if(!Modifier.isStatic(webMethod.getModifiers())) {
+   Constructor<?> ctor=target.getDeclaredConstructor();
+   ctor.setAccessible(true);
+   receiver=ctor.newInstance();
+  }
+  String paramName=args.length>4 ? new String(Base64.getDecoder().decode(args[4]),StandardCharsets.UTF_8) : "input";
   String[] results=new String[2];
   for(int i=0;i<2;i++) {
    byte[] input=Base64.getDecoder().decode(args[i+2]);
-   Object value=method.invoke(receiver,argument(method.getParameterTypes()[0],input));
-   byte[] bytes=outputBytes(value);
+   String inputStr=new String(input,StandardCharsets.UTF_8);
+   java.io.StringWriter sw=new java.io.StringWriter();
+   java.io.PrintWriter pw=new java.io.PrintWriter(sw,true);
+   StringBuilder redirectBuf=new StringBuilder();
+   java.util.Map<String,Object> attrs=new java.util.HashMap<>();
+   Class<?>[] ptypes=webMethod.getParameterTypes();
+   Object[] callArgs=new Object[ptypes.length];
+   for(int k=0;k<ptypes.length;k++) {
+    Class<?> pt=ptypes[k];
+    String pn=pt.getName();
+    if(pt==String.class || pt==CharSequence.class) {
+     callArgs[k]=inputStr;
+    } else if(pt==java.util.Map.class) {
+     java.util.Map<String,String> m=new java.util.HashMap<>();
+     m.put(paramName,inputStr);
+     callArgs[k]=m;
+    } else if(pn.endsWith(".HttpServletRequest") && pt.isInterface()) {
+     callArgs[k]=Proxy.newProxyInstance(pt.getClassLoader(),new Class<?>[]{pt},(proxy,m,a)->{
+      String mn=m.getName();
+      if(mn.equals("getParameter"))return inputStr;
+      if(mn.equals("getParameterValues"))return new String[]{inputStr};
+      if(mn.equals("getParameterMap")){java.util.Map<String,String[]> pm=new java.util.HashMap<>();pm.put(paramName,new String[]{inputStr});return pm;}
+      if(mn.equals("getParameterNames"))return java.util.Collections.enumeration(java.util.Collections.singletonList(paramName));
+      if(mn.equals("getQueryString"))return paramName+"="+inputStr;
+      if(mn.equals("getHeader"))return inputStr;
+      if(mn.equals("getHeaders"))return java.util.Collections.enumeration(java.util.Collections.singletonList(inputStr));
+      if(mn.equals("getMethod"))return "GET";
+      if(mn.equals("getRequestURI"))return "/";
+      if(mn.equals("getRequestURL"))return new StringBuffer("http://localhost/");
+      if(mn.equals("getPathInfo"))return "/"+inputStr;
+      if(mn.equals("getRemoteAddr"))return "127.0.0.1";
+      if(mn.equals("getAttribute") && a!=null && a.length==1)return attrs.get(String.valueOf(a[0]));
+      if(mn.equals("setAttribute") && a!=null && a.length==2){attrs.put(String.valueOf(a[0]),a[1]);return null;}
+      if(mn.equals("toString"))return "TomeyMockHttpServletRequest";
+      if(mn.equals("hashCode"))return 1;
+      if(mn.equals("equals"))return proxy==a[0];
+      Class<?> rt=m.getReturnType();
+      if(rt==boolean.class)return false;
+      if(rt==int.class)return 0;
+      if(rt==long.class)return 0L;
+      return null;
+     });
+    } else if(pn.endsWith(".HttpServletResponse") && pt.isInterface()) {
+     callArgs[k]=Proxy.newProxyInstance(pt.getClassLoader(),new Class<?>[]{pt},(proxy,m,a)->{
+      String mn=m.getName();
+      if(mn.equals("getWriter"))return pw;
+      if(mn.equals("sendRedirect") && a!=null && a.length>=1){redirectBuf.append(String.valueOf(a[0]));return null;}
+      if(mn.equals("getStatus"))return 200;
+      if(mn.equals("toString"))return "TomeyMockHttpServletResponse";
+      if(mn.equals("hashCode"))return 2;
+      if(mn.equals("equals"))return proxy==a[0];
+      Class<?> rt=m.getReturnType();
+      if(rt==boolean.class)return false;
+      if(rt==int.class)return 0;
+      return null;
+     });
+    } else if(pn.equals("org.springframework.ui.Model") && pt.isInterface()) {
+     callArgs[k]=Proxy.newProxyInstance(pt.getClassLoader(),new Class<?>[]{pt},(proxy,m,a)->{
+      if(m.getName().equals("addAttribute") && a!=null && a.length>=2){attrs.put(String.valueOf(a[0]),a[1]);return proxy;}
+      if(m.getName().equals("asMap"))return attrs;
+      return proxy;
+     });
+    } else {
+     try { callArgs[k]=pt.getDeclaredConstructor().newInstance(); } catch(Exception e) { callArgs[k]=null; }
+    }
+   }
+   Object value=webMethod.invoke(receiver,callArgs);
+   pw.flush();
+   String captured=sw.toString();
+   byte[] bytes;
+   if(value!=null && value.getClass().getName().equals("org.springframework.http.ResponseEntity")) {
+    Object body=value.getClass().getMethod("getBody").invoke(value);
+    bytes=outputBytes(body!=null ? body : captured);
+   } else if(value!=null) {
+    bytes=outputBytes(value);
+   } else if(!captured.isEmpty()) {
+    bytes=captured.getBytes(StandardCharsets.UTF_8);
+   } else if(redirectBuf.length()>0) {
+    bytes=redirectBuf.toString().getBytes(StandardCharsets.UTF_8);
+   } else {
+    bytes=new byte[0];
+   }
    if(bytes.length>16000)throw new IllegalArgumentException("Probe output too large");
    results[i]=Base64.getEncoder().encodeToString(bytes);
   }
@@ -324,15 +451,32 @@ if sequence_mode:
     print(json.dumps(dict(steps=observations, constructor=constructor)))
     raise SystemExit(0)
 control = 'TOMEY_CONTROL_' + spec['nonce']
-attack = ('<em data-tomey="'+spec['nonce']+'">TOMEY_PROBE</em>'
-          if spec['kind'] in ('html_reflection','entry_html_reflection') else '../../TOMEY_ESCAPE_'+spec['nonce'])
+if spec['kind'] in ('html_reflection', 'entry_html_reflection'):
+    attack = '<em data-tomey="' + spec['nonce'] + '">TOMEY_PROBE</em>'
+elif spec['kind'] == 'sql_construction':
+    attack = "TOMEY_SQL_' OR '1'='1_" + spec['nonce']
+elif spec['kind'] == 'command_construction':
+    attack = 'TOMEY_CMD_$(id)_' + spec['nonce'] + ';echo'
+else:
+    attack = '../../TOMEY_ESCAPE_' + spec['nonce']
+param_match = re.search(r'(?:getParameter|@RequestParam(?:\s*\(\s*(?:value\s*=\s*|name\s*=\s*)?))\s*\(?\s*"([A-Za-z_][A-Za-z0-9_-]{0,63})"', code)
+entry_param = param_match.group(1) if param_match else 'input'
 result = subprocess.run(['/jdk/bin/java', *jvm, '-cp', os.pathsep.join([str(classes), *spec.get('javaClasspath', [])]), 'TomeyJavaProbe',
                          (package+'.' if package else '')+parts[0], parts[1],
-                         *[base64.b64encode(x.encode()).decode() for x in (control, attack)]],
+                         *[base64.b64encode(x.encode()).decode() for x in (control, attack, entry_param)]],
                         check=True, stdout=subprocess.PIPE, timeout=8)
 lines = result.stdout.decode().splitlines()
 if len(lines) != 2:
     raise ValueError('Invalid Java probe output')
 normal, observed = [base64.b64decode(x, validate=True).decode('utf-8') for x in lines]
-print(json.dumps(dict(control_input=control, control_output=normal,
-                     attack_input=attack, attack_output=observed)))
+payload = dict(control_input=control, control_output=normal,
+               attack_input=attack, attack_output=observed)
+if spec['kind'] == 'entry_html_reflection':
+    from urllib.parse import quote
+    payload.update(dict(
+        entry_control_url='http://localhost/?' + entry_param + '=' + quote(control, safe=''),
+        entry_attack_url='http://localhost/?' + entry_param + '=' + quote(attack, safe=''),
+        entry_selector=spec['function'],
+        entry_parameter=entry_param,
+    ))
+print(json.dumps(payload))

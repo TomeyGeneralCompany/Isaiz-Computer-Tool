@@ -157,6 +157,9 @@ export {
   parsePmdJsonOutput,
   parseSpotBugsXmlOutput,
   runPmdJavaAnalysis,
+  runSpotBugsJavaAnalysis,
+  findSecBugsPluginJar,
+  findLotusJavaLibsDir,
   type JavaSastRequest,
   type JavaSastResult,
 } from "./java-sast-adapter";

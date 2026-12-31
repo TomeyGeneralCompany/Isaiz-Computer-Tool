@@ -33,64 +33,231 @@ function sourceFile(name) {
   if (fs.statSync(file).size > 256000) throw new Error('Source too large');
   return file;
 }
+let cachedTs = undefined;
+function loadTypeScriptCompiler() {
+  if (cachedTs !== undefined) return cachedTs;
+  for (const base of [__dirname, path.join(__dirname, "node_modules"), "/runtime/node_modules"]) {
+    try {
+      const resolved = require.resolve("typescript", { paths: [base] });
+      cachedTs = require(resolved);
+      return cachedTs;
+    } catch {}
+  }
+  cachedTs = null;
+  return null;
+}
+
+const transpiledCache = new Map();
+function resolveLocalModuleFile(fromAbsFile, specPath) {
+  const dir = path.dirname(fromAbsFile);
+  const rawTarget = path.resolve(dir, specPath);
+  const candidates = [
+    rawTarget, rawTarget + ".ts", rawTarget + ".tsx", rawTarget + ".jsx",
+    rawTarget + ".mjs", rawTarget + ".js", rawTarget + ".cjs",
+    path.join(rawTarget, "index.ts"), path.join(rawTarget, "index.tsx"),
+    path.join(rawTarget, "index.js"), path.join(rawTarget, "index.mjs"),
+  ];
+  for (const cand of candidates) {
+    try {
+      const real = fs.realpathSync(cand);
+      if (real.startsWith("/repo/") && fs.statSync(real).isFile() && fs.statSync(real).size <= 256000) return real;
+    } catch {}
+  }
+  return null;
+}
+
+function transpileTsFile(absFile, depth = 0) {
+  if (transpiledCache.has(absFile)) return transpiledCache.get(absFile);
+  if (depth > 4 || transpiledCache.size >= 16) return absFile;
+  const raw = fs.readFileSync(absFile, "utf8");
+  const outPath = path.join("/tmp", "lotus_ts_" + createHash("sha256").update(absFile).digest("hex").slice(0, 12) + ".mjs");
+  transpiledCache.set(absFile, outPath);
+  let transpiled = raw;
+  const ts = loadTypeScriptCompiler();
+  if (ts && typeof ts.transpileModule === "function") {
+    transpiled = ts.transpileModule(raw, {
+      fileName: absFile,
+      compilerOptions: {
+        module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.React, experimentalDecorators: true, esModuleInterop: true, allowJs: true,
+      },
+    }).outputText;
+  } else {
+    const nodeMod = require("node:module");
+    if (typeof nodeMod.stripTypeScriptTypes === "function") transpiled = nodeMod.stripTypeScriptTypes(raw, { mode: "transform" });
+  }
+  transpiled = transpiled.replace(
+    /(\b(?:import|export)\b[^"';\n]*?\bfrom\s*|\bimport\s*\(\s*)(["'])(\.{1,2}\/[^"']+)\2/g,
+    (full, prefix, quote, relSpec) => {
+      const target = resolveLocalModuleFile(absFile, relSpec);
+      if (!target) return full;
+      const resolvedOut = /\.(?:ts|tsx|jsx)$/i.test(target) ? transpileTsFile(target, depth + 1) : target;
+      return prefix + quote + pathToFileURL(resolvedOut).href + quote;
+    }
+  );
+  fs.writeFileSync(outPath, transpiled, "utf8");
+  return outPath;
+}
+
 async function loadJsOrTsModule(relFile) {
   const absFile = sourceFile(relFile);
   if (/\.(?:ts|tsx|jsx)$/i.test(absFile)) {
-    const raw = fs.readFileSync(absFile, 'utf8');
-    let transpiled = raw;
-    const nodeMod = require('node:module');
-    if (typeof nodeMod.stripTypeScriptTypes === 'function') {
-      transpiled = nodeMod.stripTypeScriptTypes(raw, { mode: 'transform' });
-    }
-    const outPath = path.join('/tmp', 'lotus_ts_' + createHash('sha256').update(absFile).digest('hex').slice(0, 12) + '.mjs');
-    fs.writeFileSync(outPath, transpiled, 'utf8');
-    return await import(pathToFileURL(outPath).href);
+    return await import(pathToFileURL(transpileTsFile(absFile, 0)).href);
   }
   return await import(pathToFileURL(absFile).href);
 }
 
+function extractJsEntryParam(source) {
+  const found = new Set();
+  const patterns = [
+    /\.searchParams\.get\s*\(\s*["']([A-Za-z_][A-Za-z0-9_-]{0,63})["']\s*\)/g,
+    /\b(?:req|request|ctx)\.(?:query|params|body)\.([A-Za-z_][A-Za-z0-9_-]{0,63})\b/g,
+    /\b(?:req|request|ctx)\.(?:query|params|body)\[\s*["']([A-Za-z_][A-Za-z0-9_-]{0,63})["']\s*\]/g,
+    /(?:const|let|var)\s*\{\s*([A-Za-z_][A-Za-z0-9_-]{0,63})\s*\}\s*=\s*(?:req|request|ctx)\.(?:query|params|body)\b/g,
+  ];
+  for (const re of patterns) {
+    for (const match of source.matchAll(re)) if (match[1]) found.add(match[1]);
+  }
+  if (found.size !== 1) throw new Error("Unsupported or ambiguous JavaScript request-parameter extraction");
+  return [...found][0];
+}
+
+function createIsolatedHttpPair(param, value, url) {
+  const headers = { host: "localhost", "user-agent": "tomey-probe/1.0", "content-type": "application/json", [param.toLowerCase()]: value };
+  const query = { [param]: value }, params = { [param]: value }, body = { [param]: value }, cookies = { [param]: value };
+  const parsedUrl = new URL(url);
+  const req = {
+    method: "GET", url: parsedUrl.pathname + parsedUrl.search, originalUrl: parsedUrl.pathname + parsedUrl.search,
+    path: parsedUrl.pathname, baseUrl: "", hostname: "localhost", protocol: "http", secure: false, ip: "127.0.0.1", ips: [],
+    query, params, body, cookies, headers, session: {}, user: null, nextUrl: parsedUrl, searchParams: parsedUrl.searchParams,
+    get(n) { return headers[String(n || "").toLowerCase()]; },
+    header(n) { return headers[String(n || "").toLowerCase()]; },
+    param(n) { return params[n] ?? body[n] ?? query[n]; },
+  };
+  const chunks = [];
+  const resHeaders = {};
+  const res = {
+    statusCode: 200, headersSent: false, locals: {},
+    status(c) { this.statusCode = c; return this; },
+    code(c) { this.statusCode = c; return this; },
+    set(k, v) { resHeaders[String(k).toLowerCase()] = v; return this; },
+    setHeader(k, v) { resHeaders[String(k).toLowerCase()] = v; return this; },
+    header(k, v) { resHeaders[String(k).toLowerCase()] = v; return this; },
+    type(ct) { resHeaders["content-type"] = ct; return this; },
+    getHeader(k) { return resHeaders[String(k).toLowerCase()]; },
+    get(k) { return resHeaders[String(k).toLowerCase()]; },
+    cookie() { return this; }, clearCookie() { return this; },
+    write(chunk) { if (chunk !== undefined && chunk !== null) chunks.push(String(chunk)); return true; },
+    send(payload) { if (payload !== undefined && payload !== null) chunks.push(typeof payload === "string" ? payload : JSON.stringify(payload)); this.headersSent = true; return this; },
+    end(payload) { if (payload !== undefined && payload !== null) chunks.push(typeof payload === "string" ? payload : JSON.stringify(payload)); this.headersSent = true; return this; },
+    json(payload) { chunks.push(JSON.stringify(payload)); this.headersSent = true; return this; },
+    redirect(a, b) { const loc = typeof b === "string" ? b : String(a); resHeaders.location = loc; chunks.push(loc); this.headersSent = true; return this; },
+    render(view, locals) { chunks.push(String(view) + " " + JSON.stringify(locals || {})); this.headersSent = true; return this; },
+    sendFile(filePath) { chunks.push(String(filePath)); this.headersSent = true; return this; },
+    _output() { return chunks.join(""); },
+  };
+  const ctx = {
+    request: req, response: res, req, res, method: "GET", url: req.url, originalUrl: req.originalUrl, path: req.path,
+    query, params, headers, status: 200, body: "", state: {},
+    set(k, v) { res.set(k, v); }, get(k) { return req.get(k); }, redirect(loc) { res.redirect(loc); },
+    throw(st, msg) { const e = new Error(String(msg || st)); e.status = st; throw e; },
+  };
+  let webReq = null;
+  if (typeof globalThis.Request === "function") {
+    webReq = new globalThis.Request(url, { method: "GET", headers: { host: "localhost" } });
+    try { Object.defineProperty(webReq, "nextUrl", { value: parsedUrl, configurable: true }); } catch {}
+  } else {
+    webReq = { url, nextUrl: parsedUrl, headers: { get: (k) => req.get(k) }, json: async () => body, text: async () => value };
+  }
+  return { req, res, ctx, webReq };
+}
+
+async function normalizeHandlerOutput(ret, res, ctx) {
+  if (ret && typeof ret === "object" && typeof ret.text === "function") return await ret.text();
+  if (typeof ret === "string") return ret;
+  if (ctx && typeof ctx.body === "string" && ctx.body.length > 0) return ctx.body;
+  const buffered = res ? res._output() : "";
+  if (buffered.length > 0) return buffered;
+  if (ret !== undefined && ret !== null && typeof ret === "object") {
+    if (typeof ret.body === "string") return ret.body;
+    try { return JSON.stringify(ret); } catch {}
+  }
+  return ret;
+}
+
+async function invokeJsEntryHandler(fn, source, param, value, url) {
+  const isKoa = /\bctx\.(?:query|params|body|request|response)\b/.test(source);
+  const isExpressOrFastify =
+    fn.length >= 2 ||
+    /\b(?:res|reply)\.(?:send|json|end|write|render|redirect|sendFile|status|code|setHeader)\b/.test(source) ||
+    /\b(?:req|request)\.(?:query|params|body)\b/.test(source);
+  const isWebRequest =
+    /\b(?:req|request)\.(?:url|nextUrl)\b/.test(source) || /\bNextRequest\b/.test(source) || /new\s+(?:Next)?Response\b/.test(source);
+  const usesRawUrlString = !isKoa && !isExpressOrFastify && !isWebRequest && /new\s+URL\s*\(/.test(source);
+  if (usesRawUrlString) return await fn(url);
+  const { req, res, ctx, webReq } = createIsolatedHttpPair(param, value, url);
+  if (isKoa) {
+    const ret = await fn(ctx, async () => {});
+    return await normalizeHandlerOutput(ret, res, ctx);
+  }
+  if (isWebRequest && fn.length <= 1) {
+    const ret = await fn(webReq);
+    return await normalizeHandlerOutput(ret, res, null);
+  }
+  if (isExpressOrFastify) {
+    const ret = await fn(req, res, () => {});
+    return await normalizeHandlerOutput(ret, res, null);
+  }
+  return await normalizeHandlerOutput(await fn(url), res, null);
+}
+
 async function javascript() {
   const recordedCommands = [];
-  if (spec.kind === 'command_construction') {
-    const cp = require('node:child_process');
+  if (spec.kind === "command_construction") {
+    const cp = require("node:child_process");
     const spy = (name) => (...args) => {
-      const cmd = typeof args[0] === 'string' ? args[0] : String(args[0] || '');
-      const opts = args.find((a) => a && typeof a === 'object' && !Array.isArray(a)) || {};
-      const shellFlag = name.startsWith('exec') || Boolean(opts.shell);
-      recordedCommands.push((shellFlag ? 'SHELL:' : 'ARGV:') + cmd + (Array.isArray(args[1]) ? ' ' + args[1].join(' ') : ''));
-      return '';
+      const cmd = typeof args[0] === "string" ? args[0] : String(args[0] || "");
+      const opts = args.find((a) => a && typeof a === "object" && !Array.isArray(a)) || {};
+      const shellFlag = name.startsWith("exec") || Boolean(opts.shell);
+      recordedCommands.push((shellFlag ? "SHELL:" : "ARGV:") + cmd + (Array.isArray(args[1]) ? " " + args[1].join(" ") : ""));
+      return "";
     };
-    try {
-      cp.exec = spy('exec');
-      cp.execSync = spy('execSync');
-      cp.spawn = spy('spawn');
-      cp.spawnSync = spy('spawnSync');
-    } catch {}
+    try { cp.exec = spy("exec"); cp.execSync = spy("execSync"); cp.spawn = spy("spawn"); cp.spawnSync = spy("spawnSync"); } catch {}
   }
+  const source = fs.readFileSync(sourceFile(spec.file), "utf8");
   const module = await loadJsOrTsModule(spec.file);
-  const fn = module[spec.function] ?? module.default?.[spec.function];
-  if (typeof fn !== 'function') throw new Error('Exported function required');
-  if (spec.kind === 'entry_html_reflection') {
-    const source = fs.readFileSync(sourceFile(spec.file), 'utf8');
-    const params = [...source.matchAll(/\.searchParams\.get\s*\(\s*["']([A-Za-z_][A-Za-z0-9_-]{0,63})["']\s*\)/g)]
-      .map(match => match[1]);
-    if (new Set(params).size !== 1 || !params.length)
-      throw new Error('Unsupported or ambiguous JavaScript request-parameter extraction');
-    const param = params[0];
-    const controlUrl = 'http://localhost/?' + param + '=' + encodeURIComponent(control);
-    const attackUrl = 'http://localhost/?' + param + '=' + encodeURIComponent(attack);
-    return [await fn(controlUrl), await fn(attackUrl), controlUrl, attackUrl, param];
+  const fn = module[spec.function] ?? module.default?.[spec.function] ?? (spec.function === "default" ? module.default : undefined);
+  if (typeof fn !== "function") throw new Error("Exported function required");
+  if (spec.kind === "entry_html_reflection") {
+    const param = extractJsEntryParam(source);
+    const controlUrl = "http://localhost/?" + param + "=" + encodeURIComponent(control);
+    const attackUrl = "http://localhost/?" + param + "=" + encodeURIComponent(attack);
+    const normal = await invokeJsEntryHandler(fn, source, param, control, controlUrl);
+    const observed = await invokeJsEntryHandler(fn, source, param, attack, attackUrl);
+    return [normal, observed, controlUrl, attackUrl, param];
   }
-  if (spec.kind === 'command_construction') {
+  const looksLikeHttpHandler =
+    fn.length >= 2 &&
+    (/\b(?:req|request|ctx)\.(?:query|params|body)\b/.test(source) ||
+     /\b(?:res|reply)\.(?:send|json|end|write|render|redirect|sendFile)\b/.test(source));
+  const invokeOne = async (inputVal) => {
+    if (looksLikeHttpHandler) {
+      let param = "input";
+      try { param = extractJsEntryParam(source); } catch {}
+      return await invokeJsEntryHandler(fn, source, param, inputVal, "http://localhost/?" + param + "=" + encodeURIComponent(inputVal));
+    }
+    return await fn(inputVal);
+  };
+  if (spec.kind === "command_construction") {
     recordedCommands.length = 0;
-    const cRet = await fn(control);
-    const cOut = recordedCommands.length ? recordedCommands.join('\n') : String(cRet ?? '');
+    const cRet = await invokeOne(control);
+    const cOut = recordedCommands.length ? recordedCommands.join("\n") : String(cRet ?? "");
     recordedCommands.length = 0;
-    const aRet = await fn(attack);
-    const aOut = recordedCommands.length ? recordedCommands.join('\n') : String(aRet ?? '');
+    const aRet = await invokeOne(attack);
+    const aOut = recordedCommands.length ? recordedCommands.join("\n") : String(aRet ?? "");
     return [cOut, aOut];
   }
-  return [await fn(control), await fn(attack)];
+  return [await invokeOne(control), await invokeOne(attack)];
 }
 async function javascriptPropertyBatch() {
   const module = await loadJsOrTsModule(spec.file);

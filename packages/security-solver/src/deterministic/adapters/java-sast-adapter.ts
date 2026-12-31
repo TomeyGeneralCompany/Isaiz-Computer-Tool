@@ -6,9 +6,9 @@
  */
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import type { FactSeverity, ProgramFact, ProgramFactKind } from "../program-facts";
 
 function findJavaToolBin(name: "pmd" | "spotbugs", envVar: string): string {
@@ -167,6 +167,104 @@ export function runPmdJavaAnalysis(req: JavaSastRequest): JavaSastResult {
       file: relMap.get(f.file) || f.file.replace(tmpDir + "/", ""),
     }));
     return { adapter: "pmd", status: "completed", facts };
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+export function findSecBugsPluginJar(): string | null {
+  const fromEnv = process.env.FINDSECBUGS_PLUGIN?.trim();
+  if (fromEnv && existsSync(fromEnv)) return fromEnv;
+  const specialistRoot = process.env.LOTUS_SPECIALIST_ROOT?.trim() || join(homedir(), ".lotus-tools");
+  const hintFile = join(specialistRoot, "findsecbugs-path.txt");
+  if (existsSync(hintFile)) {
+    try {
+      const recorded = readFileSync(hintFile, "utf8").trim();
+      if (recorded && existsSync(recorded)) return recorded;
+    } catch {}
+  }
+  const pluginDir = join(specialistRoot, "spotbugs", "plugin");
+  if (existsSync(pluginDir)) {
+    try {
+      const match = readdirSync(pluginDir).find((f) => /^findsecbugs-plugin-.*\.jar$/i.test(f));
+      if (match) return join(pluginDir, match);
+    } catch {}
+  }
+  return null;
+}
+
+export function findLotusJavaLibsDir(): string | null {
+  const fromEnv = process.env.LOTUS_JAVA_LIBS?.trim();
+  if (fromEnv && existsSync(fromEnv)) return fromEnv;
+  const specialistRoot = process.env.LOTUS_SPECIALIST_ROOT?.trim() || join(homedir(), ".lotus-tools");
+  const hintFile = join(specialistRoot, "java-libs-path.txt");
+  if (existsSync(hintFile)) {
+    try {
+      const recorded = readFileSync(hintFile, "utf8").trim();
+      if (recorded && existsSync(recorded)) return recorded;
+    } catch {}
+  }
+  const def = join(specialistRoot, "java-libs");
+  return existsSync(def) ? def : null;
+}
+
+export function runSpotBugsJavaAnalysis(req: JavaSastRequest): JavaSastResult {
+  if (!isSpotBugsAvailable()) return { adapter: "spotbugs", status: "unavailable", facts: [] };
+  const tmpDir = mkdtempSync(join(tmpdir(), "lotus-spotbugs-"));
+  const srcDir = join(tmpDir, "src");
+  const classesDir = join(tmpDir, "classes");
+  mkdirSync(srcDir, { recursive: true });
+  mkdirSync(classesDir, { recursive: true });
+  try {
+    const items = (req.allSources && req.allSources.length > 0 ? req.allSources : [{ path: req.file, content: req.source }])
+      .filter((s) => /\.java$/i.test(s.path))
+      .slice(0, 64);
+    const writtenFiles: string[] = [];
+    for (const item of items) {
+      const safeRel = item.path.replace(/^\/+/, "").replace(/\.\./g, "_");
+      const dest = join(srcDir, safeRel);
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, item.content, "utf8");
+      writtenFiles.push(dest);
+    }
+    if (writtenFiles.length === 0) return { adapter: "spotbugs", status: "completed", facts: [] };
+    const libDir = findLotusJavaLibsDir();
+    const libJars: string[] = [];
+    if (libDir) {
+      try {
+        for (const f of readdirSync(libDir)) if (f.endsWith(".jar")) libJars.push(join(libDir, f));
+      } catch {}
+    }
+    const cpArgs = libJars.length > 0 ? ["-cp", libJars.join(delimiter)] : [];
+    const compileProc = spawnSync(
+      "javac",
+      ["-proc:none", "-encoding", "UTF-8", ...cpArgs, "-d", classesDir, ...writtenFiles],
+      { encoding: "utf8", timeout: Math.min(req.timeoutMs ?? 30_000, 30_000), maxBuffer: 8 * 1024 * 1024 },
+    );
+    const hasCompiledClasses = (() => {
+      const stack = [classesDir];
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        for (const entry of readdirSync(cur, { withFileTypes: true })) {
+          const full = join(cur, entry.name);
+          if (entry.isDirectory()) stack.push(full);
+          else if (entry.name.endsWith(".class")) return true;
+        }
+      }
+      return false;
+    })();
+    if (compileProc.status !== 0 && !hasCompiledClasses) {
+      return { adapter: "spotbugs", status: "completed", facts: [], error: (compileProc.stderr || "javac compilation skipped").slice(0, 400) };
+    }
+    const sbArgs = ["-textui", "-xml:withMessages", "-effort:default", "-low"];
+    const fsbJar = findSecBugsPluginJar();
+    if (fsbJar) sbArgs.push("-pluginList", fsbJar);
+    if (libJars.length > 0) sbArgs.push("-auxclasspath", libJars.join(delimiter));
+    sbArgs.push(classesDir);
+    const sbProc = spawnSync(spotbugsBinary(), sbArgs, { encoding: "utf8", timeout: req.timeoutMs ?? 40_000, maxBuffer: 16 * 1024 * 1024 });
+    const rawXml = (sbProc.stdout || "").trim();
+    if (!rawXml || !rawXml.includes("<BugCollection")) return { adapter: "spotbugs", status: "completed", facts: [] };
+    return { adapter: "spotbugs", status: "completed", facts: parseSpotBugsXmlOutput(rawXml, req.file) };
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

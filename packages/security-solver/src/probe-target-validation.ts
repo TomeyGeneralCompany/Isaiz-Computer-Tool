@@ -84,6 +84,17 @@ export async function supportedJavaProbeHints(path:string,limit=32):Promise<stri
     if(!eligible.includes(selector))eligible.push(selector);
     if(eligible.length>=limit)break;
   }
+  const webRe=/\b(?:public|protected)\s+((?:(?:static|final|synchronized)\s+)*)(?:void|String|Object|ResponseEntity(?:<[^>{}]+>)?)\s+([A-Za-z_$][\w$]*)\s*\(((?:[^(){};]|\([^()]{0,120}\)){1,400})\)\s*(?:throws\s+[\w.,\s]+)?\s*\{/g;
+  for(const match of code.matchAll(webRe)) {
+    const params=match[3];
+    const isWebHandler=/\bHttpServletRequest\b|\bHttpServletResponse\b|@(?:RequestParam|PathVariable|RequestHeader|RequestBody)\b/.test(params);
+    if(!isWebHandler)continue;
+    const isStatic=/\bstatic\b/.test(match[1]);
+    if(!isStatic && !hasPublicNoArg)continue;
+    const selector=cls+'.'+match[2];
+    if(!eligible.includes(selector))eligible.push(selector);
+    if(eligible.length>=limit)break;
+  }
   return eligible;
 }
 
