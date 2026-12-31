@@ -620,6 +620,42 @@ export class AnalysisProgressStore {
     record.lifecycle=this.isConclusive(record)?"experiment_completed":
       record.properties.some(p=>p.state==="prerequisites_pending")?"dependencies_pending":"experiment_pending";
   }
+  // Mark any orphaned unexecuted test_constructed property from a prior run
+  // (no verified evidence and not staged in the current run's queue) as
+  // superseded by a verified or actively staged source-witnessed property on
+  // the same lead. Superseded entries are only pruned once the replacement
+  // property produces verified EVM evidence (state === "test_completed").
+  supersedeOrphanedConstructedProperties(leadId:string,activeStagedIds:ReadonlySet<string>):boolean {
+    const record=this.records.get(leadId);
+    if(!record)return false;
+    const anchor=record.properties.find(p=>
+      p.state==="test_completed"&&p.unresolvedPrerequisites.length===0&&
+      this.hasValidWitnesses(record,p.sourceWitnesses)&&p.experimentIds.length>0&&
+      p.experimentIds.every(id=>this.hasValidEvidence(record,id)))||
+      record.properties.find(p=>
+      p.state==="test_constructed"&&p.unresolvedPrerequisites.length===0&&
+      this.hasValidWitnesses(record,p.sourceWitnesses)&&p.experimentIds.length>0&&
+      p.experimentIds.some(id=>activeStagedIds.has(id)));
+    if(!anchor)return false;
+    let changed=false;
+    for(const p of record.properties){
+      if(p.id===anchor.id)continue;
+      if(p.state==="test_constructed"&&p.experimentIds.length>0&&
+        p.experimentIds.every(id=>!this.hasValidEvidence(record,id)&&!activeStagedIds.has(id))){
+        if(p.supersededBy!==anchor.id){
+          p.supersededBy=anchor.id;
+          changed=true;
+        }
+      }
+    }
+    if(!changed)return false;
+    const successful=new Set(record.properties.filter(p=>p.state==="test_completed"&&p.experimentIds.length>0).map(p=>p.id));
+    record.properties=record.properties.filter(p=>!(p.supersededBy&&successful.has(p.supersededBy)));
+    this.pruneSubsumedWitnesslessProperties(record);
+    record.lifecycle=this.isConclusive(record)?"experiment_completed":
+      record.properties.some(p=>p.state==="prerequisites_pending")?"dependencies_pending":"experiment_pending";
+    return true;
+  }
   // Reconcile persisted relational-call blockers against a freshly computed
   // ProgramFactsGraph for the exact same acquired sourceSha256. Only stale
   // unresolved_call/unresolved_external_call/ambiguous_call blockers that are

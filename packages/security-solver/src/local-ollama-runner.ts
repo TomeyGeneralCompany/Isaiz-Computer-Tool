@@ -871,22 +871,34 @@ export async function runLocalAudit(
             lead.id,"caller_scope",exp.hypothesisId||null,exp.securityProperty,witnesses])).digest("hex"):
           exp.hypothesisId||createHash("sha256").update(JSON.stringify([
             lead.id,exp.securityProperty,witnesses])).digest("hex");
-        const alreadyLinked=analysisProgressStore.records.get(lead.id)?.properties
+        const leadRecord=analysisProgressStore.records.get(lead.id);
+        const alreadyLinked=leadRecord?.properties
           .some(p=>p.id===propertyId&&p.experimentIds.includes(id));
+        const alreadyVerified=leadRecord?.properties
+          .some(p=>p.id===propertyId&&p.experimentIds.includes(id)&&p.state==="test_completed");
+        if(!alreadyVerified){
+          if(!preexisting){
+            if(phase==="post-experiment")stageLock.registerRepairedExperiment(id,lead.id,lead.sourceSha256,witnesses);
+            else stageLock.discover(id);
+            stagedPlans.push({id,plan});
+          } else if(!preexisting.plan.sequence && plan.sequence){
+            preexisting.plan.sequence=plan.sequence;
+          }
+          analyzeApprovedIds.add(id);
+        }
         if(alreadyLinked){
           analysisProgressStore.addRepairExperiment(lead.id,propertyId,id,witnesses,
             exp.path!==lead.path&&!limitedToCaller,!partialIds.has(exp.id));
           added++;
+          if(!alreadyVerified&&!preexisting)repairAdded++;
+          if(!alreadyVerified){
+            await appendFile(logFile,"[EXPERIMENT_REPAIR_PLANNED] "+JSON.stringify({
+              leadId:lead.id,experimentId:id,property:exp.securityProperty,
+              reused:!!preexisting,restored:true,scope:limitedToCaller?"caller_integration":"concrete_source",
+              sourceSha256:lead.sourceSha256,witnesses:witnesses.length})+"\n");
+          }
           continue;
         }
-        if(!preexisting){
-          if(phase==="post-experiment")stageLock.registerRepairedExperiment(id,lead.id,lead.sourceSha256,witnesses);
-          else stageLock.discover(id);
-          stagedPlans.push({id,plan});
-        } else if(!preexisting.plan.sequence && plan.sequence){
-          preexisting.plan.sequence=plan.sequence;
-        }
-        analyzeApprovedIds.add(id);
         // Caller integration does not discharge the interface's missing
         // production implementation. Only source-proven concrete inheritance
         // may replace that missing-fixture obligation.
@@ -898,6 +910,10 @@ export async function runLocalAudit(
           leadId:lead.id,experimentId:id,property:exp.securityProperty,
           reused:!!preexisting,scope:limitedToCaller?"caller_integration":"concrete_source",
           sourceSha256:lead.sourceSha256,witnesses:witnesses.length})+"\n");
+      }
+      if(added>0){
+        const activeStagedIds=new Set(stagedPlans.map(x=>x.id));
+        analysisProgressStore.supersedeOrphanedConstructedProperties(lead.id,activeStagedIds);
       }
       const completedStrategy=strategyBase+":"+repairAttemptIdentity(
         analysisProgressStore.records.get(lead.id)!);
@@ -1296,7 +1312,7 @@ export async function runLocalAudit(
     if(adapter==="deterministic")stageLock.assertAnalysisInventoryExhausted();
     limits.onCandidateCoverage?.(analysisProgressStore.counts);
     await appendFile(logFile,"[ANALYSIS_PROPERTY_PENDING] "+JSON.stringify(analysisProgressStore.counts)+"\n");
-    const effectiveStatus=status==="complete"&&adapter!=="deterministic"&&(analysisProgressStore.remaining>0||stageLock.analysisProgress.pendingIds.length>0)?"partial":status;
+    const effectiveStatus=status==="complete"&&adapter!=="deterministic"&&(analysisProgressStore.remaining>0||stageLock.analysisProgress.pendingIds.length>0||stageLock.analysisInventoryProgress.remaining>0)?"partial":status;
     const effectiveReason=effectiveStatus==="partial"?(reason||"bounded_model_analysis_batch"):reason;
     if(effectiveStatus==="complete"&&stageLock.analysisProgress.pendingIds.length===0){
       try{stageLock.completeAnalysisBatch();}catch{}
@@ -2574,6 +2590,7 @@ export async function runLocalAudit(
           await appendFile(logFile,'[STAGE_UNLOCK] EXPERIMENT -> REVIEW\n');
           continue;
         }
+        limits.onCandidateCoverage?.(analysisProgressStore.counts);
         stageLock.completeExperiments(certificate);
         limits.onExperimentLedger?.({selected:stageLock.candidateCount,
           resolved:stageLock.completedCount,outcomes:stageLock.outcomeCounts});

@@ -6645,6 +6645,7 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
   const hasSelfContainedGuardedExperiment=out.some(experiment=>
     experiment.securityProperty.startsWith("source-proven guarded ")||
     experiment.securityProperty.startsWith("source-proven inherited guard ")||
+    experiment.securityProperty.startsWith("source-proven privileged primitive ")||
     experiment.securityProperty.startsWith("source-proven initializer replay ")||
     experiment.securityProperty.startsWith("source-proven zero-dividend ")||
     experiment.securityProperty.startsWith("source-proven no-op ")||
