@@ -101,7 +101,7 @@ else:
   assert.notEqual(JSON.parse(db.select().from(schema.securityPrograms).get()!.scopeSummary!).huntCoverage.status,"complete");
   // A complete unsupported inventory is stored without consuming model turns.
   const previousCalls=modelCalls;
-  writeFileSync(git,readFileSync(git,"utf8").replaceAll("sample.cjs","sample.ts"));
+  writeFileSync(git,readFileSync(git,"utf8").replaceAll("sample.cjs","sample.rb"));
   await assert.rejects(huntProgram(program,"auto"), /Source capability preflight/);
   assert.equal(readDailyQuota()!.dispatched,2,"Unsupported inventory must not consume inspection quota");
   assert.equal(modelCalls,previousCalls);
