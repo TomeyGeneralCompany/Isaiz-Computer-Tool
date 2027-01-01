@@ -1,0 +1,142 @@
+name: Cloud Real-World TRON DAO Investigation (Java + JS/TS)
+
+# Copy this file to .github/workflows/cloud-real-world-trondao.yml to enable
+# dedicated GitHub Actions Cloud Run testing for TRON DAO (java-tron + tronweb).
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: 'TRON DAO repository scope (polyglot = java-tron + tronweb, java = java-tron, js = tronweb)'
+        required: false
+        default: 'polyglot'
+        type: choice
+        options:
+          - polyglot
+          - java
+          - js
+      timeout_min:
+        description: 'Inactivity timeout in minutes (5-120)'
+        required: false
+        default: '60'
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: cloud-real-world-trondao
+  cancel-in-progress: false
+
+jobs:
+  cloud-run-trondao:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      HACKERONE_ENABLED: 'true'
+      IMMUNEFI_ENABLED: 'true'
+      LOCAL_OLLAMA_MODEL: qwen3:4b
+      LOCAL_MODEL_ADAPTER: ollama
+      LOCAL_OLLAMA_TOOL_PROTOCOL: json
+      LOCAL_MODEL_PROFILE: deterministic
+      LOCAL_CONTROLLER_OWNED_ACTIONS: 'true'
+      AUTOHACK_AUTO_SOURCE_PREFETCH: 'true'
+      AUTOHACK_GUIDED_SOURCE_PROBES: 'true'
+      LOCAL_HUNT_DYNAMIC_ALLOWANCE: 'true'
+      LOCAL_CONTROLLER_FULL_SOURCE_INDEX: 'true'
+      AUTOHACK_OLLAMA_URL: http://127.0.0.1:11434/api/chat
+      AUTOHACK_SINGLE_BOUNTY_DIAGNOSTIC: '1'
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_AUGMENT_MODE: hybrid
+      GEMINI_AUGMENT_STAGES: ANALYZE,EXPERIMENT,REVIEW
+      LOCAL_ANALYZE_DETERMINISTIC_PRETRIAGE: 'true'
+      LOCAL_ANALYZE_MAX_BATCHES: '4'
+      LOCAL_ANALYZE_MAX_WALL_MS: '2100000'
+      GEMINI_THINKING_LEVEL: MEDIUM
+      GEMINI_MIN_INTERVAL_MS: '5000'
+      GEMINI_TIMEOUT_MS: '120000'
+      GEMINI_FALLBACK_MODEL: gemini-3.1-flash-lite
+      GEMINI_MAX_CALLS_PER_RUN: '150'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Restore cached core deterministic specialists
+        uses: actions/cache@v4
+        with:
+          path: ~/.lotus-tools
+          key: lotus-specialists-core-v1-${{ hashFiles('scripts/install-deterministic-specialists.sh') }}
+          restore-keys: |
+            lotus-specialists-core-v1-
+      - name: Restore and persist analysis checkpoints across cloud runs
+        uses: actions/cache@v4
+        with:
+          path: ~/.lotus-clone-analysis
+          key: lotus-analysis-trondao-${{ github.run_id }}
+          restore-keys: |
+            lotus-analysis-trondao-
+      - name: Install dependencies, Java/JS/TS reproduction runtime, and specialists
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap default-jdk-headless
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          npm ci
+          bash scripts/install-reproduction-runtime.sh
+          bash scripts/install-solidity-validation-tools.sh
+          bash scripts/install-deterministic-specialists.sh --core || true
+          SPECIALIST_ROOT="${LOTUS_SPECIALIST_ROOT:-$HOME/.lotus-tools}"
+          if [[ -f "$SPECIALIST_ROOT/env.sh" ]]; then
+            echo "$SPECIALIST_ROOT/bin" >> "$GITHUB_PATH"
+            echo "$SPECIALIST_ROOT/python/bin" >> "$GITHUB_PATH"
+            [[ -x "$SPECIALIST_ROOT/python/bin/python3" ]] && echo "LOTUS_PYTHON=$SPECIALIST_ROOT/python/bin/python3" >> "$GITHUB_ENV"
+            [[ -f "$SPECIALIST_ROOT/javaparser-path.txt" ]] && echo "JAVAPARSER_JAR=$(cat "$SPECIALIST_ROOT/javaparser-path.txt")" >> "$GITHUB_ENV"
+          fi
+      - name: Start isolated Docker Ollama with Qwen3 4B
+        run: |
+          docker run -d --name lotus-cloud-ollama -p 127.0.0.1:11434:11434 ollama/ollama:latest
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          docker exec lotus-cloud-ollama ollama pull qwen3:4b
+      - name: Initialize isolated database and seed TRON DAO (Java + JS/TS)
+        run: |
+          printf 'GITHUB_TOKEN=%s
+HACKERONE_ENABLED=true
+HACKERONE_API_USERNAME=mock-user
+HACKERONE_API_TOKEN=mock-token
+' "${{ secrets.GITHUB_TOKEN }}" > .env
+          node --import tsx scripts/initialize-db.ts
+          node --import tsx scripts/seed-trondao.ts --scope "${{ inputs.scope || 'polyglot' }}"
+      - name: Confirm seeded TRON DAO eligibility
+        run: |
+          bash scripts/run-one-bounty.sh --list
+      - name: Run authorized TRON DAO real-world investigation
+        id: hunt
+        run: |
+          set -uo pipefail
+          mkdir -p data/one-bounty data/repair-feedback
+          set +e
+          bash scripts/run-one-bounty.sh --program h1-tron_dao --timeout-min "${{ inputs.timeout_min || '60' }}" 2>&1 | tee data/repair-feedback/terminal.log
+          status=${PIPESTATUS[0]}
+          set -e
+          echo "$status" > data/repair-feedback/exit-code.txt
+          exit "$status"
+      - name: Collect full controller and investigation evidence
+        if: always()
+        run: |
+          mkdir -p data/repair-feedback
+          tar -czf data/repair-feedback/diagnostics.tar.gz data/one-bounty data/logs 2>/dev/null || true
+      - name: Upload diagnostic artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lotus-cloud-trondao-${{ github.run_id }}
+          path: data/repair-feedback/**
+          retention-days: 30
+      - name: Stop Docker Ollama
+        if: always()
+        run: docker rm -f lotus-cloud-ollama || true

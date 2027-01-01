@@ -1700,7 +1700,7 @@ export async function runLocalAudit(
         !!limits.initialSourcePaths?.includes('audit-policy.txt'));
       workflow.bindStageLock(stageLock);
       const indexedPaths=[...new Set(limits.initialSourcePaths||[])].filter(path=>
-        /^source-[0-9]+\/.+\.(?:sol|java|py|js|mjs|cjs)$/.test(path));
+        /^source-[0-9]+\/.+\.(?:sol|java|py|js|mjs|cjs|ts|tsx|jsx|mts|cts)$/.test(path));
       const inventory=[];
       for(const path of indexedPaths){
         const content=await readFile(await safePath(path),'utf8');
@@ -2678,7 +2678,7 @@ export async function runLocalAudit(
          !constraints.action.includes('read_file') &&
          (limits.initialSourcePaths||[]).some(path=>
            /^source-[0-9]+\//.test(path) &&
-           /\.(?:py|js|mjs|cjs|java|sol)$/.test(path) &&
+           /\.(?:py|js|mjs|cjs|ts|tsx|jsx|mts|cts|java|sol)$/.test(path) &&
            !workflow.snapshot().readPaths.includes(path))) {
         constraints={...constraints,action:['read_file',...constraints.action]};
         await appendFile(logFile,'[UNREAD_SOURCE_ACTION_RESTORED] '+
@@ -3271,7 +3271,7 @@ export async function runLocalAudit(
         // invitation for repeated speculative model finalization.
         const snapshot=workflow.snapshot();
         const eligible=(limits.initialSourcePaths||[]).filter(path=>
-          path.startsWith('source-') && /\.(?:sol|java|py|js|mjs|cjs)$/.test(path));
+          path.startsWith('source-') && /\.(?:sol|java|py|js|mjs|cjs|ts|tsx|jsx|mts|cts)$/.test(path));
         // A file is complete only after its terminal page, not its first read.
         const unread=eligible.filter(path=>!terminalReadPages.has(path));
         await appendFile(logFile,'[CONTROLLER_CANDIDATE_QUEUE_EXHAUSTED] '+
@@ -5296,7 +5296,7 @@ export async function runLocalAudit(
               const readPaths=new Set(workflow.snapshot().readPaths);
               const candidates=(limits.initialSourcePaths||[]).filter(p=>
                 p.startsWith('source-') && p!==testedPath &&
-                /\.(?:py|js|mjs|cjs|java|sol)$/.test(p));
+                /\.(?:py|js|mjs|cjs|ts|tsx|jsx|mts|cts|java|sol)$/.test(p));
               candidates.sort((a,b)=>
                 Number(/(?:caller|handler|route|controller|entry|server)/i.test(b))-
                 Number(/(?:caller|handler|route|controller|entry|server)/i.test(a)));

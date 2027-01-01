@@ -156,7 +156,7 @@ function evaluateViaBwrapReproduction(req: {
     let relFile = req.file.replace(/^\/+/, "");
     if (!repoDir) {
       repoDir = join(tmp, "repo");
-      if (!/\.(?:js|mjs|cjs)$/.test(relFile)) {
+      if (!/\.(?:js|mjs|cjs|ts|tsx|jsx|mts|cts)$/.test(relFile)) {
         relFile = relFile.replace(/\.[^.]+$/, "") + ".mjs";
       }
       const targetFull = join(repoDir, relFile);
