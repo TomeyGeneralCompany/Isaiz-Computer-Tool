@@ -28,28 +28,13 @@ export function controllerSourceRiskSignal(path:string,source:string):number {
       if(/^(?:deposit|withdraw|earlyWithdraw|topupDeposit|rolloverDeposit|mintVested|fund|claim|redeem|stake|unstake|borrow|repay|liquidate|swap|zap|rescue|skim)$/i.test(fnName))
         score=Math.max(score,12);
     }
-  }else if(/\.(?:py|js|mjs|cjs|ts|tsx|jsx|mts|cts|java)$/.test(path)) {
+  }else if(/\.(?:py|js|mjs|cjs|ts|tsx|jsx|java)$/.test(path)) {
     const output=/(?:<p\b|<div\b|<span\b|<html\b|innerHTML|document\.write)/i.test(source);
     const returns=/\breturn\b/.test(source);
     const sanitizer=/\b(?:escape|escapeHtml|sanitize|htmlspecialchars|DOMPurify)\s*\(|\.replace\s*\(\s*(?:\/&|\s*"&")/i.test(source);
     if(output&&returns)score+=sanitizer?2:40;
     if(/(?:gateway|handler|controller|router|entry)/i.test(path) &&
        /(?:responseBody|response_body|parse_qs|urlsplit|searchParams)/.test(source))score+=8;
-    // Bounded real-world Java & JS/TS navigation signals (< 20 so Crucible
-    // negative-control thresholds stay strictly preserved).
-    if(path.endsWith('.java') && !/(?:^|\/)(?:test|tests|fixtures|mocks?)(?:\/|$)/i.test(path)) {
-      let javaBoost=0;
-      if(/(?:extends\s+AbstractActuator|implements\s+Actuator|\bvalidate\s*\([^)]*\)|\bexecute\s*\([^)]*TransactionResultCapsule)/.test(source))javaBoost=Math.max(javaBoost,12);
-      if(/(?:\bdo(?:Get|Post|Put|Delete)\s*\(|@(?:RequestMapping|GetMapping|PostMapping|PutMapping|DeleteMapping|Path)\b|HttpServletRequest)/.test(source))javaBoost=Math.max(javaBoost,10);
-      if(/(?:ObjectInputStream|Runtime\.getRuntime\s*\(\s*\)\.exec|ProcessBuilder|XMLDecoder|ScriptEngineManager|ecrecover|verifySignature)/.test(source))javaBoost=Math.max(javaBoost,11);
-      score=Math.max(score,javaBoost);
-    } else if(/\.(?:js|mjs|cjs|ts|tsx|jsx|mts|cts)$/.test(path) && !/(?:^|\/)(?:test|tests|__tests__|fixtures|mocks?)(?:\/|$)/i.test(path)) {
-      let jsBoost=0;
-      if(/(?:\beval\s*\(|new\s+Function\s*\(|child_process|__proto__|constructor\.prototype)/.test(source))jsBoost=Math.max(jsBoost,11);
-      if(/(?:signTransaction|triggerSmartContract|triggerConstantContract|encodeParams|decodeParams|ecrecover|createSmartContract)/.test(source))jsBoost=Math.max(jsBoost,12);
-      if(/(?:router\.(?:get|post|put|delete|use)\s*\(|app\.(?:get|post|put|delete|use)\s*\(|NextRequest|export\s+(?:async\s+)?function\s+(?:GET|POST|PUT|DELETE)\b)/.test(source))jsBoost=Math.max(jsBoost,10);
-      score=Math.max(score,jsBoost);
-    }
   }
   return score;
 }

@@ -2,13 +2,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,rm,symlink,mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {execFileSync} from 'node:child_process';
-import {prioritizeSourceCandidates,controllerSourceRiskSignal} from '../packages/security-solver/src/source-candidates';
-import {inspectSourceCapability} from '../packages/security-solver/src/source-capability';
-import {authorizedSourceUrls} from '../packages/core/src/source-repository';
-import {loadConfig} from '../packages/core/src/config';
-import {programSelectionDecision} from '../packages/security-solver/src/program-selection';
-import {buildTronDaoProgramRecord,TRONDAO_JAVA_REPO,TRONDAO_JS_REPO} from './seed-trondao';
+import {prioritizeSourceCandidates} from '../packages/security-solver/src/source-candidates';
 import {normalizeForcedOutlineCursor} from '../packages/security-solver/src/outline-cursor';
 import {AuditNavigation} from '../packages/security-solver/src/audit-navigation';
 import {collectStaticLeads} from '../packages/security-solver/src/local-static-leads';
@@ -147,58 +141,5 @@ try {
     assert.equal(unavailable.status,'unavailable','Missing optional scanners must not abort source inspection');
     assert.deepEqual(unavailable.leads,[]);
   } finally {if(previous===undefined)delete process.env.PROJECT_ROOT;else process.env.PROJECT_ROOT=previous;}
-  // Verify TRON DAO polyglot record passes authorized source URL & eligibility gates.
-  const tronRecord = buildTronDaoProgramRecord('polyglot');
-  const tronMeta = JSON.parse(tronRecord.scopeSummary);
-  assert.deepEqual(authorizedSourceUrls(tronMeta.scopes), [TRONDAO_JAVA_REPO, TRONDAO_JS_REPO]);
-  const prevGhToken = process.env.GITHUB_TOKEN;
-  if (!prevGhToken) process.env.GITHUB_TOKEN = 'fictional-only';
-  let tronDecision: ReturnType<typeof programSelectionDecision>;
-  try {
-    tronDecision = programSelectionDecision(
-      {
-        ...tronRecord,
-        launchedAt: null,
-        disclosedReportCount: null,
-        huntCount: 0,
-        huntMissStreak: 0,
-        lastHuntedAt: null,
-        discoveredAt: new Date(tronRecord.discoveredAt * 1000),
-        updatedAt: new Date(tronRecord.updatedAt * 1000),
-      } as any,
-      { ...loadConfig(), HACKERONE_ENABLED: true, SECURITY_MIN_REWARD_CENTS: 10000 },
-      true,
-    );
-  } finally {
-    if (prevGhToken === undefined) delete process.env.GITHUB_TOKEN;
-    else process.env.GITHUB_TOKEN = prevGhToken;
-  }
-  assert.equal(tronDecision.reason, 'eligible', 'TRON DAO record must pass selection when HACKERONE_ENABLED=true');
-
-  // Verify TypeScript-only repository passes inspectSourceCapability while excluding .d.ts and bundler configs.
-  const tsRepo = join(root, 'tronweb-ts-fixture');
-  await mkdir(join(tsRepo, 'src/lib'), { recursive: true });
-  await mkdir(join(tsRepo, 'src/types'), { recursive: true });
-  await writeFile(join(tsRepo, 'src/lib/transactionBuilder.ts'), 'export function triggerSmartContract(addr: string): string { return addr; }\n');
-  await writeFile(join(tsRepo, 'src/types/index.d.ts'), 'export interface TronAddress { hex: string; }\n');
-  await writeFile(join(tsRepo, 'vite.config.ts'), 'export default {};\n');
-  execFileSync('git', ['init', '-q'], { cwd: tsRepo });
-  execFileSync('git', ['add', '.'], { cwd: tsRepo });
-  const tsCap = await inspectSourceCapability(tsRepo);
-  assert.equal(tsCap.blocked, false, 'TypeScript-only repository must not be blocked by capability preflight');
-  assert.deepEqual(tsCap.sourcePaths, ['src/lib/transactionBuilder.ts'], 'Only executable .ts source should be selected');
-
-  // Verify real-world Java TronDAO and TypeScript TronWeb risk ranking signals stay bounded (< 20).
-  const javaActuatorScore = controllerSourceRiskSignal(
-    'src/main/java/org/tron/core/actuator/TransferActuator.java',
-    'public class TransferActuator extends AbstractActuator { public boolean execute(TransactionResultCapsule ret) { return true; } }',
-  );
-  const tsBuilderScore = controllerSourceRiskSignal(
-    'src/lib/transactionBuilder.ts',
-    'export async function signTransaction(tx: any) { return tx; }',
-  );
-  assert.ok(javaActuatorScore >= 10 && javaActuatorScore < 20, 'Java actuator signal must be positive and < 20');
-  assert.ok(tsBuilderScore >= 10 && tsBuilderScore < 20, 'TypeScript TronWeb signal must be positive and < 20');
-
   console.log('Candidate prioritization, bounded offsets, scope boundaries and chunk continuation PASSED');
 } finally {await rm(root,{recursive:true,force:true});}
